@@ -7,8 +7,8 @@
  * Shows upload progress and processing status per file.
  */
 
-import { useState, useRef, useCallback } from 'react';
-import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, X } from 'lucide-react';
+import { useState, useRef, useCallback, useEffect } from 'react';
+import { Upload, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { UploadProgress } from '@/types/document';
 
@@ -23,39 +23,13 @@ export default function FileUploadZone({ onUploadComplete, isUploading, setIsUpl
   const [uploadProgress, setUploadProgress] = useState<UploadProgress[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragOver(true);
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
   }, []);
 
-  const handleDragLeave = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragOver(false);
-  }, []);
-
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragOver(false);
-
-    const files = Array.from(e.dataTransfer.files);
-    if (files.length > 0) {
-      uploadFiles(files);
-    }
-  }, []);
-
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length > 0) {
-      uploadFiles(files);
-    }
-    // Reset input so the same file can be re-uploaded
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }, []);
-
-  const uploadFiles = async (files: File[]) => {
+  const uploadFiles = useCallback(async (files: File[]) => {
     setIsUploading(true);
 
     // Initialize progress tracking
@@ -79,7 +53,8 @@ export default function FileUploadZone({ onUploadComplete, isUploading, setIsUpl
       });
 
       if (!response.ok) {
-        throw new Error(`Upload failed: ${response.statusText}`);
+        const body = await response.json().catch(() => null) as { error?: string } | null;
+        throw new Error(body?.error || `Upload failed: ${response.status} ${response.statusText}`);
       }
 
       const data = await response.json();
@@ -96,10 +71,9 @@ export default function FileUploadZone({ onUploadComplete, isUploading, setIsUpl
 
       onUploadComplete();
 
-      // Clear progress after delay
-      setTimeout(() => {
-        setUploadProgress([]);
-      }, 3000);
+      // Clear progress after delay (cleared on unmount)
+      if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = setTimeout(() => setUploadProgress([]), 3000);
     } catch (error) {
       setUploadProgress(prev =>
         prev.map(p => ({
@@ -111,7 +85,39 @@ export default function FileUploadZone({ onUploadComplete, isUploading, setIsUpl
     } finally {
       setIsUploading(false);
     }
-  };
+  }, [onUploadComplete, setIsUploading]);
+
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(true);
+  }, []);
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+  }, []);
+
+  const handleDrop = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length > 0) {
+      void uploadFiles(files);
+    }
+  }, [uploadFiles]);
+
+  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length > 0) {
+      void uploadFiles(files);
+    }
+    // Reset input so the same file can be re-uploaded
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }, [uploadFiles]);
 
   return (
     <div className="space-y-3">

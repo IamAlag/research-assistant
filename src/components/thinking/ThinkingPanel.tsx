@@ -152,7 +152,7 @@ export default function ThinkingPanel({ steps, searchResults, isOpen, onClose }:
                         className="overflow-hidden"
                       >
                         <div className="px-4 pb-4 space-y-2">
-                          {searchResults.map((sc, i) => (
+                          {searchResults.map((sc) => (
                             <div
                               key={sc.chunk.chunkId}
                               className="p-2.5 rounded-lg bg-[var(--color-glass-light)] 

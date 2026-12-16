@@ -26,6 +26,9 @@ export default function Header({ documentCount, onToggleSidebar, sidebarOpen }: 
           whileHover={{ scale: 1.02 }}
           whileTap={{ scale: 0.98 }}
           id="sidebar-toggle"
+          aria-expanded={sidebarOpen}
+          aria-controls="document-sidebar"
+          aria-label={sidebarOpen ? 'Hide documents sidebar' : 'Show documents sidebar'}
         >
           <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[var(--color-primary-500)] 
                           to-[var(--color-primary-700)] flex items-center justify-center

@@ -44,7 +44,7 @@ export default function CitationCard({ citation, index }: CitationCardProps) {
             Page {citation.pageNumber} · {citation.sectionHeading}
           </p>
         </div>
-        <span className={`text-[8px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 uppercase tracking-wider ${
+        <span title={`Relevance score: ${scorePercent}%`} className={`text-[8px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 uppercase tracking-wider ${
           citation.relevanceScore >= 0.75
             ? 'bg-[var(--color-success-500)]/15 text-[var(--color-success-400)]'
             : citation.relevanceScore >= 0.45

@@ -1,109 +1,118 @@
 /**
- * Text cleaning utilities.
- * 
- * Normalizes extracted text to ensure consistent chunking and retrieval quality.
- * Handles common PDF extraction artifacts, encoding issues, and formatting problems.
+ * Text cleaning and position-lookup utilities.
+ *
+ * PDF text uses a form feed (\f) at the start of every page, inserted by the
+ * document processor. cleanText() preserves those markers so chunk page numbers
+ * can be computed exactly instead of estimated.
  */
+
+export const PAGE_BREAK = '\f';
 
 /**
  * Clean extracted text by removing artifacts and normalizing formatting.
- * This is critical for PDF-extracted text which often contains broken lines,
- * extra whitespace, and control characters.
+ * Keeps newlines, tabs and page-break markers (\f).
  */
 export function cleanText(text: string): string {
   let cleaned = text;
 
-  // Remove null bytes and control characters (except newlines and tabs)
-  cleaned = cleaned.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  // Normalize line endings first so later rules only need to handle \n
+  cleaned = cleaned.replace(/\r\n?/g, '\n');
 
-  // Normalize Unicode whitespace characters to standard spaces
-  cleaned = cleaned.replace(/[\u00A0\u2000-\u200B\u2028\u2029\u202F\u205F\u3000]/g, ' ');
+  // Remove null bytes and control characters (except \t, \n and the \f page marker)
+  cleaned = cleaned.replace(/[\x00-\x08\x0B\x0E-\x1F\x7F]/g, '');
 
-  // Fix hyphenated line breaks (common in PDFs): "compre-\nhensive" → "comprehensive"
-  cleaned = cleaned.replace(/(\w)-\s*\n\s*(\w)/g, '$1$2');
+  // Normalize Unicode whitespace characters to standard spaces (zero-width space removed)
+  cleaned = cleaned.replace(/\u200B/g, '');
+  cleaned = cleaned.replace(/[\u00A0\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g, ' ');
 
-  // Collapse multiple spaces into one
-  cleaned = cleaned.replace(/ {2,}/g, ' ');
+  // Fix hyphenated line breaks (common in PDFs): "compre-\nhensive" → "comprehensive".
+  // Only spaces/tabs around the newline, so page markers are never swallowed.
+  cleaned = cleaned.replace(/(\p{L})-[ \t]*\n[ \t]*(\p{Ll})/gu, '$1$2');
 
-  // Normalize line endings
-  cleaned = cleaned.replace(/\r\n/g, '\n');
+  // Collapse runs of spaces/tabs
+  cleaned = cleaned.replace(/[ \t]{2,}/g, ' ');
+
+  // Trim spaces/tabs from each line (String.trim would also strip \f)
+  cleaned = cleaned.replace(/^[ \t]+|[ \t]+$/gm, '');
 
   // Collapse 3+ newlines into 2 (preserve paragraph boundaries)
   cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
 
-  // Trim whitespace from each line
-  cleaned = cleaned
-    .split('\n')
-    .map(line => line.trim())
-    .join('\n');
-
-  // Remove leading/trailing whitespace
-  cleaned = cleaned.trim();
-
-  return cleaned;
+  return cleaned.replace(/^\s+|\s+$/g, (ws) => ws.replace(/[^\f]/g, ''));
 }
 
-/**
- * Extract section headings from text.
- * Supports Markdown-style headings and ALL-CAPS headings common in PDFs.
- */
-export function extractSectionHeadings(text: string): string[] {
+const MARKDOWN_HEADING = /^#{1,6}\s+(.+)$/;
+const CAPS_HEADING = /^[A-Z][A-Z\s]{10,}$/;
+
+/** Precomputed heading positions so section lookups are O(log n) per chunk. */
+export interface SectionIndex {
+  offsets: number[];
+  headings: string[];
+}
+
+export function buildSectionIndex(text: string): SectionIndex {
+  const offsets: number[] = [];
   const headings: string[] = [];
+  let lineStart = 0;
 
-  // Markdown headings: # Heading, ## Heading, etc.
-  const mdMatches = text.matchAll(/^(#{1,6})\s+(.+)$/gm);
-  for (const match of mdMatches) {
-    headings.push(match[2].trim());
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(/\f/g, '').trim();
+    const md = line.match(MARKDOWN_HEADING);
+    if (md) {
+      offsets.push(lineStart);
+      headings.push(md[1].trim());
+    } else if (CAPS_HEADING.test(line)) {
+      offsets.push(lineStart);
+      headings.push(line);
+    }
+    lineStart += rawLine.length + 1;
   }
+  return { offsets, headings };
+}
 
-  // ALL-CAPS lines that look like section headings (3+ words, no punctuation at end)
-  const capsMatches = text.matchAll(/^([A-Z][A-Z\s]{10,})$/gm);
-  for (const match of capsMatches) {
-    headings.push(match[1].trim());
+/** Number of entries in a sorted array that are <= value. */
+function countAtOrBelow(sorted: number[], value: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] <= value) lo = mid + 1;
+    else hi = mid;
   }
+  return lo;
+}
 
-  return headings;
+/** The nearest heading at or before the offset. */
+export function sectionAt(index: SectionIndex, offset: number): string {
+  const i = countAtOrBelow(index.offsets, offset) - 1;
+  return i >= 0 ? index.headings[i] : 'Introduction';
+}
+
+/** Offsets of every page-break marker in the text. */
+export function findPageBreaks(text: string): number[] {
+  const positions: number[] = [];
+  let i = text.indexOf(PAGE_BREAK);
+  while (i !== -1) {
+    positions.push(i);
+    i = text.indexOf(PAGE_BREAK, i + 1);
+  }
+  return positions;
 }
 
 /**
- * Determine which section a given text offset falls under.
- * Returns the most recent heading before the offset.
+ * Page number for a character offset. Uses the \f page markers when present
+ * (each page starts with one), otherwise estimates from the position ratio.
  */
-export function getSectionAtOffset(text: string, offset: number): string {
-  const textBefore = text.substring(0, offset);
-  const lines = textBefore.split('\n');
-
-  // Walk backwards to find the nearest heading
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
-    // Markdown heading
-    if (/^#{1,6}\s+/.test(line)) {
-      return line.replace(/^#{1,6}\s+/, '').trim();
-    }
-    // ALL-CAPS heading
-    if (/^[A-Z][A-Z\s]{10,}$/.test(line)) {
-      return line.trim();
-    }
+export function pageAt(
+  pageBreaks: number[],
+  offset: number,
+  textLength: number,
+  totalPages: number
+): number {
+  if (pageBreaks.length > 0) {
+    const page = countAtOrBelow(pageBreaks, offset);
+    return Math.min(Math.max(1, page), Math.max(1, totalPages));
   }
-
-  return 'Introduction';
-}
-
-/**
- * Estimate the page number for a given character offset in text.
- * Uses a heuristic based on form feed characters (\f) or character count.
- */
-export function estimatePageNumber(text: string, offset: number, totalPages: number): number {
-  const textBefore = text.substring(0, offset);
-
-  // If the text contains form feed characters (PDF page breaks)
-  const formFeedCount = (textBefore.match(/\f/g) || []).length;
-  if (formFeedCount > 0) {
-    return Math.min(formFeedCount + 1, totalPages);
-  }
-
-  // Fallback: estimate based on character position ratio
-  if (totalPages <= 1) return 1;
-  const ratio = offset / text.length;
-  return Math.max(1, Math.min(Math.ceil(ratio * totalPages), totalPages));
+  if (totalPages <= 1 || textLength === 0) return 1;
+  return Math.max(1, Math.min(Math.ceil((offset / textLength) * totalPages), totalPages));
 }

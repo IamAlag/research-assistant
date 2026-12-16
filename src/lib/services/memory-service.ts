@@ -1,109 +1,95 @@
 /**
  * Chat Memory Service.
- * 
- * Manages per-session conversation history with sliding window context.
- * Stores chat history, referenced documents, and supports context
- * persistence for conversational follow-up questions.
+ *
+ * Per-session conversation history with a sliding window. Sessions live in
+ * memory and are evicted least-recently-used once MAX_SESSIONS is reached, so a
+ * long-running server no longer grows without bound.
  */
 
 import type { ChatMessage } from '@/types/chat';
 
-/** Maximum messages to keep in history per session */
+/** Maximum messages to keep per session */
 const MAX_HISTORY_MESSAGES = 20;
 
-/** In-memory session store */
-const sessions = new Map<string, {
+/** Maximum sessions kept in memory */
+const MAX_SESSIONS = 500;
+
+/** Long answers (full reports) are truncated when replayed as history */
+const MAX_HISTORY_CHARS_PER_MESSAGE = 1500;
+
+interface Session {
   messages: ChatMessage[];
   documentIds: Set<string>;
   createdAt: string;
   updatedAt: string;
-}>();
-
-/**
- * Get or create a session.
- */
-function getOrCreateSession(sessionId: string) {
-  if (!sessions.has(sessionId)) {
-    sessions.set(sessionId, {
-      messages: [],
-      documentIds: new Set(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-  }
-  return sessions.get(sessionId)!;
 }
 
-/**
- * Add a message to the session history.
- */
+/** Map preserves insertion order, which we use as the LRU order. */
+const sessions = new Map<string, Session>();
+
+function touch(sessionId: string, session: Session): void {
+  sessions.delete(sessionId);
+  sessions.set(sessionId, session);
+}
+
+function getOrCreateSession(sessionId: string): Session {
+  let session = sessions.get(sessionId);
+  if (!session) {
+    const now = new Date().toISOString();
+    session = { messages: [], documentIds: new Set(), createdAt: now, updatedAt: now };
+    if (sessions.size >= MAX_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      if (oldest !== undefined) sessions.delete(oldest);
+    }
+  }
+  touch(sessionId, session);
+  return session;
+}
+
 export function addMessage(sessionId: string, message: ChatMessage): void {
   const session = getOrCreateSession(sessionId);
   session.messages.push(message);
   session.updatedAt = new Date().toISOString();
 
-  // Trim to max history size (keep system messages)
   if (session.messages.length > MAX_HISTORY_MESSAGES) {
-    const systemMessages = session.messages.filter(m => m.role === 'system');
-    const nonSystemMessages = session.messages.filter(m => m.role !== 'system');
-    session.messages = [
-      ...systemMessages,
-      ...nonSystemMessages.slice(-MAX_HISTORY_MESSAGES + systemMessages.length),
-    ];
+    const systemMessages = session.messages.filter((m) => m.role === 'system');
+    const keep = Math.max(0, MAX_HISTORY_MESSAGES - systemMessages.length);
+    const recent = keep > 0 ? session.messages.filter((m) => m.role !== 'system').slice(-keep) : [];
+    session.messages = [...systemMessages, ...recent];
   }
 }
 
-/**
- * Get the conversation history for a session.
- * Returns messages formatted for LLM context injection.
- */
 export function getHistory(sessionId: string): ChatMessage[] {
   const session = sessions.get(sessionId);
-  if (!session) return [];
-  return [...session.messages];
+  return session ? [...session.messages] : [];
 }
 
 /**
- * Get the last N messages as a formatted context string.
+ * The last N user/assistant messages as a prompt-ready string.
+ * Call this BEFORE adding the current question, otherwise it is duplicated.
  */
 export function getFormattedHistory(sessionId: string, maxMessages: number = 6): string {
-  const history = getHistory(sessionId);
-  if (history.length === 0) return '';
-
-  const recent = history.slice(-maxMessages);
-  return recent
-    .filter(m => m.role !== 'system')
-    .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+  return getHistory(sessionId)
+    .filter((m) => m.role !== 'system')
+    .slice(-maxMessages)
+    .map((m) => {
+      const content = m.content.length > MAX_HISTORY_CHARS_PER_MESSAGE
+        ? m.content.slice(0, MAX_HISTORY_CHARS_PER_MESSAGE) + ' …[truncated]'
+        : m.content;
+      return `${m.role === 'user' ? 'User' : 'Assistant'}: ${content}`;
+    })
     .join('\n\n');
 }
 
-/**
- * Track a document as referenced in this session.
- */
 export function addDocumentReference(sessionId: string, documentId: string): void {
-  const session = getOrCreateSession(sessionId);
-  session.documentIds.add(documentId);
+  getOrCreateSession(sessionId).documentIds.add(documentId);
 }
 
-/**
- * Get all document IDs referenced in a session.
- */
 export function getReferencedDocuments(sessionId: string): string[] {
   const session = sessions.get(sessionId);
-  if (!session) return [];
-  return Array.from(session.documentIds);
+  return session ? Array.from(session.documentIds) : [];
 }
 
-/**
- * Clear a session's history.
- */
 export function clearSession(sessionId: string): void {
   sessions.delete(sessionId);
-}
-
-/**
- * Get all active session IDs.
- */
-export function getActiveSessionIds(): string[] {
-  return Array.from(sessions.keys());
 }

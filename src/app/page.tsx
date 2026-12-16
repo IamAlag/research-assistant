@@ -73,7 +73,7 @@ export default function HomePage() {
    */
   const handleDeleteDocument = useCallback(async (id: string) => {
     try {
-      const response = await fetch(`/api/documents?id=${id}`, { method: 'DELETE' });
+      const response = await fetch(`/api/documents?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (response.ok) {
         setDocuments(prev => prev.filter(d => d.id !== id));
       }
@@ -127,7 +127,8 @@ export default function HomePage() {
       });
 
       if (!response.ok) {
-        throw new Error(`Chat request failed: ${response.statusText}`);
+        const body = await response.json().catch(() => null) as { error?: string } | null;
+        throw new Error(body?.error || `Chat request failed: ${response.status} ${response.statusText}`);
       }
 
       const reader = response.body?.getReader();
@@ -167,7 +168,10 @@ export default function HomePage() {
                   }
                   return [...prev, step];
                 });
-                collectedSteps.push(step);
+                // Steps are sent twice (active, then complete): keep only the latest version.
+                const existingStep = collectedSteps.findIndex(s => s.id === step.id);
+                if (existingStep >= 0) collectedSteps[existingStep] = step;
+                else collectedSteps.push(step);
                 break;
               }
 
@@ -266,6 +270,11 @@ export default function HomePage() {
         )
       );
     } finally {
+      // If the stream ended without a 'done' event (network drop, server crash),
+      // don't leave the message stuck in its streaming state.
+      setMessages(prev =>
+        prev.map(msg => (msg.id === assistantId && msg.isStreaming ? { ...msg, isStreaming: false } : msg))
+      );
       setIsLoading(false);
     }
   }, [isLoading, sessionId]);
@@ -275,13 +284,15 @@ export default function HomePage() {
    */
   const handleRegenerate = useCallback(() => {
     if (lastUserMessageRef.current && !isLoading) {
-      // Remove the last assistant message
+      // Remove the last assistant message AND the user message that prompted it,
+      // because handleSendMessage adds the user message again (it was duplicated before).
       setMessages(prev => {
         const lastAssistantIdx = prev.map(m => m.role).lastIndexOf('assistant');
-        if (lastAssistantIdx >= 0) {
-          return prev.slice(0, lastAssistantIdx);
-        }
-        return prev;
+        if (lastAssistantIdx < 0) return prev;
+        const cut = lastAssistantIdx > 0 && prev[lastAssistantIdx - 1].role === 'user'
+          ? lastAssistantIdx - 1
+          : lastAssistantIdx;
+        return prev.slice(0, cut);
       });
       handleSendMessage(lastUserMessageRef.current);
     }

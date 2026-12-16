@@ -96,7 +96,7 @@ Start with these files; do not try to understand every file at once.
    ```
 2. Install dependencies:
    ```bash
-   npm ci --legacy-peer-deps
+   npm ci
    ```
 3. Create a file named `.env.local` in the project root and put your own key inside:
    ```dotenv

@@ -72,7 +72,7 @@ flowchart TD
 ```bash
 git clone https://github.com/IamAlag/research-assistant.git
 cd research-assistant
-npm ci --legacy-peer-deps
+npm ci
 ```
 
 Create a `.env.local` file in the project root:

@@ -1,129 +1,124 @@
 /**
- * Pluggable Vector Store Provider.
- * 
- * Custom in-memory vector store implementation using cosine similarity.
- * This avoids any dependency on specific LangChain vector store packages
- * and gives us full control over the retrieval logic.
- * 
- * Design decision: By implementing our own vector store, we:
- * 1. Eliminate native dependency issues (faiss-node, etc.)
- * 2. Have full control over similarity computation
- * 3. Can easily add MMR, metadata filtering, etc.
- * 4. Can swap to Pinecone/Upstash by implementing the same interface
+ * In-memory Vector Store.
+ *
+ * Chunks are grouped per document (Map<documentId, entries>), which makes
+ * per-document filtering and deletion O(chunks in that document) instead of a
+ * scan over everything. Embeddings are L2-normalised Float32Arrays, so cosine
+ * similarity is a plain dot product.
+ *
+ * When Redis is configured, each request first syncs with the shared chunk index
+ * (one SMEMBERS call) and only downloads documents this instance has not seen yet.
+ * That keeps serverless instances consistent with each other: a document uploaded
+ * through one instance becomes searchable on all of them.
  */
 
-import { embedQuery, embedDocuments } from './embedding-service';
+import { embedQuery, embedDocuments, dot, type Embedding } from './embedding-service';
 import type { DocumentChunk } from '@/types/document';
-import { loadVectorRecords, saveVectorRecords, isPersistentStorageConfigured } from './persistence-service';
+import {
+  isPersistentStorageConfigured,
+  listChunkDocumentIds,
+  loadChunks,
+  saveChunks,
+  removeChunks,
+} from './persistence-service';
 
-/** A stored vector entry with its embedding and metadata */
 interface VectorEntry {
   chunk: DocumentChunk;
-  embedding: number[];
+  embedding: Embedding;
 }
 
-// Ensure the vector store structures survive HMR reloads
-interface GlobalVectorStore {
-  vectorEntries: VectorEntry[];
-  storedDocumentIds: Set<string>;
-  chunkRegistry: Map<string, DocumentChunk>;
-  vectorStoreLoaded: boolean;
+export interface SearchHit {
+  document: DocumentChunk;
+  score: number;
 }
 
-const globalForVectors = globalThis as unknown as GlobalVectorStore;
+const globalForVectors = globalThis as unknown as {
+  __raVectorsByDoc?: Map<string, VectorEntry[]>;
+  __raVectorSync?: Promise<void> | null;
+};
 
-if (!globalForVectors.vectorEntries) {
-  globalForVectors.vectorEntries = [];
-}
-if (!globalForVectors.storedDocumentIds) {
-  globalForVectors.storedDocumentIds = new Set<string>();
-}
-if (!globalForVectors.chunkRegistry) {
-  globalForVectors.chunkRegistry = new Map<string, DocumentChunk>();
-}
-if (typeof globalForVectors.vectorStoreLoaded !== 'boolean') {
-  globalForVectors.vectorStoreLoaded = false;
+const vectorsByDoc = globalForVectors.__raVectorsByDoc ?? new Map<string, VectorEntry[]>();
+globalForVectors.__raVectorsByDoc = vectorsByDoc;
+
+function buildEntries(unordered: DocumentChunk[]): VectorEntry[] {
+  const chunks = [...unordered].sort((a, b) => a.chunkIndex - b.chunkIndex);
+  const embeddings = embedDocuments(chunks.map((c) => c.content));
+  return chunks.map((chunk, i) => ({ chunk, embedding: embeddings[i] }));
 }
 
-const vectorEntries = globalForVectors.vectorEntries;
-const storedDocumentIds = globalForVectors.storedDocumentIds;
-const chunkRegistry = globalForVectors.chunkRegistry;
-let vectorStoreLoaded = globalForVectors.vectorStoreLoaded;
+async function syncWithPersistence(): Promise<void> {
+  const persistedIds = await listChunkDocumentIds();
+  if (persistedIds === null) return; // Redis unavailable: keep serving local data
 
-async function ensureVectorStoreLoaded(): Promise<void> {
-  if (vectorStoreLoaded || !isPersistentStorageConfigured()) {
-    return;
+  const persistedSet = new Set(persistedIds);
+  for (const docId of vectorsByDoc.keys()) {
+    if (!persistedSet.has(docId)) vectorsByDoc.delete(docId);
   }
 
-  const persistedEntries = await loadVectorRecords<VectorEntry>();
-  if (persistedEntries && persistedEntries.length > 0) {
-    vectorEntries.splice(0, vectorEntries.length, ...persistedEntries);
-    storedDocumentIds.clear();
-    chunkRegistry.clear();
+  const missing = persistedIds.filter((id) => !vectorsByDoc.has(id));
+  if (missing.length === 0) return;
 
-    for (const entry of vectorEntries) {
-      storedDocumentIds.add(entry.chunk.documentId);
-      chunkRegistry.set(entry.chunk.chunkId, entry.chunk);
+  const loaded = await loadChunks<DocumentChunk>(missing);
+  for (const [docId, chunks] of loaded) {
+    vectorsByDoc.set(docId, buildEntries(chunks));
+  }
+  console.log(`[VectorStore] Loaded ${loaded.size} document(s) from persistence`);
+}
+
+/** Make sure this instance has every persisted document. Concurrent callers share one sync. */
+async function ensureSynced(): Promise<void> {
+  if (!isPersistentStorageConfigured()) return;
+  if (!globalForVectors.__raVectorSync) {
+    globalForVectors.__raVectorSync = syncWithPersistence().finally(() => {
+      globalForVectors.__raVectorSync = null;
+    });
+  }
+  await globalForVectors.__raVectorSync;
+}
+
+function entriesFor(documentFilter?: string[]): VectorEntry[] {
+  if (documentFilter && documentFilter.length > 0) {
+    return documentFilter.flatMap((id) => vectorsByDoc.get(id) ?? []);
+  }
+  return Array.from(vectorsByDoc.values()).flat();
+}
+
+/** Keep the k best items without sorting the whole array. */
+function topKByScore<T extends { score: number }>(items: T[], k: number): T[] {
+  if (items.length <= k * 4) {
+    return items.sort((a, b) => b.score - a.score).slice(0, k);
+  }
+  const best: T[] = [];
+  for (const item of items) {
+    if (best.length < k) {
+      best.push(item);
+      if (best.length === k) best.sort((a, b) => b.score - a.score);
+    } else if (item.score > best[k - 1].score) {
+      let i = k - 1;
+      while (i > 0 && best[i - 1].score < item.score) {
+        best[i] = best[i - 1];
+        i--;
+      }
+      best[i] = item;
     }
   }
-
-  vectorStoreLoaded = true;
-  globalForVectors.vectorStoreLoaded = true;
-}
-
-async function persistVectorStore(): Promise<void> {
-  if (!isPersistentStorageConfigured()) {
-    return;
-  }
-
-  await saveVectorRecords(vectorEntries);
+  return best.sort((a, b) => b.score - a.score);
 }
 
 /**
- * Compute cosine similarity between two vectors.
- */
-function cosineSimilarity(a: number[], b: number[]): number {
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (let i = 0; i < a.length; i++) {
-    dotProduct += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-
-  const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denominator === 0) return 0;
-  return dotProduct / denominator;
-}
-
-/**
- * Add document chunks to the vector store.
- * Computes embeddings for each chunk and stores them.
+ * Add one document's chunks. Persists them (if configured) before making them
+ * searchable, so a failed write is reported instead of silently lost.
  */
 export async function addChunksToStore(chunks: DocumentChunk[]): Promise<void> {
-  await ensureVectorStoreLoaded();
+  if (chunks.length === 0) return;
+  const documentId = chunks[0].documentId;
 
-  // Compute embeddings for all chunks
-  const texts = chunks.map(c => c.content);
-  const embeddings = await embedDocuments(texts);
-
-  // Store each chunk with its embedding
-  for (let i = 0; i < chunks.length; i++) {
-    vectorEntries.push({
-      chunk: chunks[i],
-      embedding: embeddings[i],
-    });
-    storedDocumentIds.add(chunks[i].documentId);
-    chunkRegistry.set(chunks[i].chunkId, chunks[i]);
-  }
-
-  await persistVectorStore();
+  await saveChunks(documentId, chunks);
+  vectorsByDoc.set(documentId, buildEntries(chunks));
 
   console.log(
-    `[VectorStore] Added ${chunks.length} chunks from "${chunks[0]?.documentName}". ` +
-    `Total: ${vectorEntries.length} vectors`
+    `[VectorStore] Added ${chunks.length} chunks from "${chunks[0].documentName}". ` +
+    `Documents: ${vectorsByDoc.size}`
   );
 }
 
@@ -131,177 +126,92 @@ export async function similaritySearch(
   query: string,
   topK: number = 8,
   documentFilter?: string[]
-): Promise<Array<{ document: DocumentChunk; score: number }>> {
-  await ensureVectorStoreLoaded();
+): Promise<SearchHit[]> {
+  await ensureSynced();
 
-  if (vectorEntries.length === 0) return [];
+  const entries = entriesFor(documentFilter);
+  if (entries.length === 0) return [];
 
-  // Apply document filter first to avoid unnecessary cosine similarity checks
-  let entriesToSearch = vectorEntries;
-  if (documentFilter && documentFilter.length > 0) {
-    entriesToSearch = vectorEntries.filter(entry => documentFilter.includes(entry.chunk.documentId));
-  }
-
-  if (entriesToSearch.length === 0) return [];
-
-  // Embed the query
-  const queryEmbedding = await embedQuery(query);
-
-  // Score only the filtered entries
-  const scored = entriesToSearch.map(entry => ({
+  const queryEmbedding = embedQuery(query);
+  const scored = entries.map((entry) => ({
     document: entry.chunk,
-    score: cosineSimilarity(queryEmbedding, entry.embedding),
+    score: dot(queryEmbedding, entry.embedding),
   }));
-
-  // Sort by score descending and return top-K
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, topK);
+  return topKByScore(scored, topK);
 }
 
 /**
- * Perform MMR (Maximal Marginal Relevance) search.
- * Balances relevance with diversity to reduce redundant results.
- * 
- * MMR formula: argmax[lambda * sim(q, d) - (1 - lambda) * max(sim(d, d_selected))]
+ * Maximal Marginal Relevance search: balances relevance against redundancy.
+ * score = lambda * sim(q, d) - (1 - lambda) * max(sim(d, selected))
  */
 export async function mmrSearch(
   query: string,
   topK: number = 8,
   lambda: number = 0.7,
   documentFilter?: string[]
-): Promise<Array<{ document: DocumentChunk; score: number }>> {
-  await ensureVectorStoreLoaded();
+): Promise<SearchHit[]> {
+  await ensureSynced();
 
-  if (vectorEntries.length === 0) return [];
+  const entries = entriesFor(documentFilter);
+  if (entries.length === 0) return [];
 
-  // Apply document filter first to avoid unnecessary cosine similarity checks
-  let entriesToSearch = vectorEntries;
-  if (documentFilter && documentFilter.length > 0) {
-    entriesToSearch = vectorEntries.filter(entry => documentFilter.includes(entry.chunk.documentId));
-  }
+  const queryEmbedding = embedQuery(query);
+  const candidates = topKByScore(
+    entries.map((entry) => ({ entry, score: dot(queryEmbedding, entry.embedding) })),
+    Math.min(topK * 3, entries.length)
+  );
 
-  if (entriesToSearch.length === 0) return [];
+  // maxSimToSelected[i] is updated incrementally after each pick (O(k * n) instead of O(k^2 * n)).
+  const maxSimToSelected = new Float32Array(candidates.length);
+  const used = new Uint8Array(candidates.length);
+  const selected: SearchHit[] = [];
 
-  const queryEmbedding = await embedQuery(query);
-  const fetchK = Math.min(topK * 3, entriesToSearch.length);
-
-  // Score only the filtered entries by similarity to query
-  let candidates = entriesToSearch.map((entry, idx) => ({
-    index: idx,
-    document: entry.chunk,
-    embedding: entry.embedding,
-    queryScore: cosineSimilarity(queryEmbedding, entry.embedding),
-  }));
-
-  // Sort by query similarity and take top fetchK candidates
-  candidates.sort((a, b) => b.queryScore - a.queryScore);
-  candidates = candidates.slice(0, fetchK);
-
-  // Greedy MMR selection
-  const selected: typeof candidates = [];
-  const remaining = [...candidates];
-
-  while (selected.length < topK && remaining.length > 0) {
-    let bestIdx = 0;
+  while (selected.length < topK && selected.length < candidates.length) {
+    let bestIdx = -1;
     let bestScore = -Infinity;
-
-    for (let i = 0; i < remaining.length; i++) {
-      const relevance = remaining[i].queryScore;
-
-      // Max similarity to any already-selected document
-      let maxDiversity = 0;
-      for (const sel of selected) {
-        const sim = cosineSimilarity(remaining[i].embedding, sel.embedding);
-        maxDiversity = Math.max(maxDiversity, sim);
-      }
-
-      const mmrScore = lambda * relevance - (1 - lambda) * maxDiversity;
-      if (mmrScore > bestScore) {
-        bestScore = mmrScore;
+    for (let i = 0; i < candidates.length; i++) {
+      if (used[i]) continue;
+      const mmr = lambda * candidates[i].score - (1 - lambda) * maxSimToSelected[i];
+      if (mmr > bestScore) {
+        bestScore = mmr;
         bestIdx = i;
       }
     }
 
-    selected.push(remaining[bestIdx]);
-    remaining.splice(bestIdx, 1);
+    used[bestIdx] = 1;
+    const picked = candidates[bestIdx];
+    selected.push({ document: picked.entry.chunk, score: picked.score });
+
+    for (let i = 0; i < candidates.length; i++) {
+      if (used[i]) continue;
+      const sim = dot(candidates[i].entry.embedding, picked.entry.embedding);
+      if (sim > maxSimToSelected[i]) maxSimToSelected[i] = sim;
+    }
   }
 
-  return selected.map((s, i) => ({
-    document: s.document,
-    score: s.queryScore,
-  }));
+  return selected;
 }
 
-/**
- * Get a chunk by its ID from the registry.
- */
-export function getChunkById(chunkId: string): DocumentChunk | undefined {
-  return chunkRegistry.get(chunkId);
-}
-
-/**
- * Delete all chunks for a specific document.
- */
 export async function deleteDocumentChunks(documentId: string): Promise<void> {
-  await ensureVectorStoreLoaded();
-
-  // Remove from vector entries
-  for (let i = vectorEntries.length - 1; i >= 0; i--) {
-    if (vectorEntries[i].chunk.documentId === documentId) {
-      vectorEntries.splice(i, 1);
-    }
-  }
-
-  // Remove from chunk registry
-  for (const [chunkId, chunk] of chunkRegistry.entries()) {
-    if (chunk.documentId === documentId) {
-      chunkRegistry.delete(chunkId);
-    }
-  }
-
-  storedDocumentIds.delete(documentId);
-  await persistVectorStore();
-  console.log(`[VectorStore] Deleted chunks for document "${documentId}". Remaining: ${vectorEntries.length}`);
+  await removeChunks(documentId);
+  vectorsByDoc.delete(documentId);
+  console.log(`[VectorStore] Deleted chunks for "${documentId}". Documents: ${vectorsByDoc.size}`);
 }
 
-/**
- * Get all stored document IDs.
- */
 export async function getStoredDocumentIds(): Promise<string[]> {
-  await ensureVectorStoreLoaded();
-  return Array.from(storedDocumentIds);
+  await ensureSynced();
+  return Array.from(vectorsByDoc.keys());
 }
 
-/**
- * Get the total number of chunks stored.
- */
-export function getTotalChunkCount(): number {
-  return chunkRegistry.size;
-}
-
-/**
- * Check if the vector store has any documents.
- */
 export async function hasDocuments(): Promise<boolean> {
-  await ensureVectorStoreLoaded();
-  return vectorEntries.length > 0;
+  await ensureSynced();
+  for (const entries of vectorsByDoc.values()) {
+    if (entries.length > 0) return true;
+  }
+  return false;
 }
 
-/**
- * Retrieve the first few introductory chunks of a document.
- */
+/** First few chunks of a document, in reading order (entries are stored in order). */
 export function getIntroductoryChunks(documentId: string, count: number = 3): DocumentChunk[] {
-  if (!vectorStoreLoaded && !isPersistentStorageConfigured()) {
-    return vectorEntries
-      .filter(entry => entry.chunk.documentId === documentId)
-      .map(entry => entry.chunk)
-      .sort((a, b) => a.chunkIndex - b.chunkIndex)
-      .slice(0, count);
-  }
-
-  return vectorEntries
-    .filter(entry => entry.chunk.documentId === documentId)
-    .map(entry => entry.chunk)
-    .sort((a, b) => a.chunkIndex - b.chunkIndex)
-    .slice(0, count);
+  return (vectorsByDoc.get(documentId) ?? []).slice(0, count).map((e) => e.chunk);
 }

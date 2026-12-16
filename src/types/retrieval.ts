@@ -54,7 +54,7 @@ export interface RetrievalResult {
 /** Default retrieval configuration */
 export const DEFAULT_RETRIEVAL_CONFIG: RetrievalConfig = {
   topK: 8,
-  similarityThreshold: 0.3,
+  similarityThreshold: 0.2,
   useMMR: false,
   mmrLambda: 0.7,
   useReranking: true,
