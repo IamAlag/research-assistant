@@ -6,7 +6,7 @@
  */
 
 import { useRef, useEffect } from 'react';
-import { MessageSquarePlus, Upload, BookOpen, Sparkles, Brain } from 'lucide-react';
+import { Upload, BookOpen, Sparkles, Brain } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import ChatMessageComponent from './ChatMessage';
 import ChatInput from './ChatInput';
@@ -48,11 +48,12 @@ export default function ChatContainer({
           <EmptyState hasDocuments={hasDocuments} onActionClick={onSend} />
         ) : (
           <div className="max-w-3xl mx-auto px-4 py-6 space-y-6">
-            {messages.map((msg) => (
+            {messages.map((msg, i) => (
               <ChatMessageComponent
                 key={msg.id}
                 message={msg}
-                onRegenerate={msg.role === 'assistant' ? onRegenerate : undefined}
+                // Regenerate always re-runs the latest question, so only offer it on the latest answer.
+                onRegenerate={msg.role === 'assistant' && i === messages.length - 1 && !isLoading ? onRegenerate : undefined}
               />
             ))}
 

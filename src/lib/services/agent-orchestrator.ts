@@ -15,57 +15,65 @@
  * The entire pipeline streams results back to the client in real-time.
  */
 
-import { generateResponse, generateStreamingResponse, parseLLMJson } from './llm-service';
+import { generateResponse, generateStreamingResponse, parseLLMJson, fillTemplate } from './llm-service';
 import { retrieveChunks, retrieveForMultipleQueries, retrieveBalancedAcrossDocuments } from './retrieval-service';
-import { addMessage, getFormattedHistory, addDocumentReference } from './memory-service';
 import { hasDocuments, getStoredDocumentIds } from './vector-store-provider';
 import { getDocumentList } from './document-store';
+import { getConfig, MAX_EVIDENCE_TOKENS } from '@/lib/config';
 import { SYSTEM_PROMPT } from '@/lib/prompts/system-prompt';
 import { PLANNER_PROMPT } from '@/lib/prompts/planner-prompt';
 import { EVALUATOR_PROMPT } from '@/lib/prompts/evaluator-prompt';
 import { SYNTHESIZER_PROMPT, REPORT_PROMPT, COMPARE_PROMPT } from '@/lib/prompts/synthesizer-prompt';
-import { generateMessageId, generateStepId } from '@/lib/utils/id-generator';
-import type { ChatMessage, Citation, ThinkingStep, StreamEvent } from '@/types/chat';
+import { generateStepId } from '@/lib/utils/id-generator';
+import type { Citation, ThinkingStep, StreamEvent } from '@/types/chat';
 import type { AgentPlan, EvidenceEvaluation, AgentConfig } from '@/types/agent';
 import type { ScoredChunk } from '@/types/retrieval';
 import { DEFAULT_AGENT_CONFIG } from '@/types/agent';
 
-/** Metadata about all uploaded documents (stored externally) */
-let documentMetadataList: Array<{ id: string; fileName: string; title: string }> = [];
+type DocumentListEntry = { id: string; fileName: string; title: string };
 
-/**
- * Update the document metadata list (called when documents are added/removed).
- */
-export function updateDocumentList(docs: Array<{ id: string; fileName: string; title: string }>) {
-  documentMetadataList = docs;
-}
+/** Maximum number of citations returned to the UI */
+const MAX_CITATIONS = 8;
 
 /**
  * Run the agentic reasoning pipeline for a user question.
  * Yields StreamEvent objects that the API route serializes as SSE.
  */
-export async function* processQuestion(
-  question: string,
-  sessionId: string,
-  config: Partial<AgentConfig> = {}
-): AsyncGenerator<StreamEvent> {
+export interface QuestionInput {
+  /** Owner of the workspace to search */
+  userId: string;
+  question: string;
+  /** Earlier turns of this conversation, formatted for prompts (excluding this question) */
+  history: string;
+  /** Restrict the search to these documents; empty or missing = all of the user's documents */
+  documentIds?: string[];
+  config?: Partial<AgentConfig>;
+}
+
+export async function* processQuestion({
+  userId,
+  question,
+  history,
+  documentIds,
+  config = {},
+}: QuestionInput): AsyncGenerator<StreamEvent> {
   const agentConfig = { ...DEFAULT_AGENT_CONFIG, ...config };
   const thinkingSteps: ThinkingStep[] = [];
   const allEvidence: ScoredChunk[] = [];
   let citations: Citation[] = [];
 
-  // Save user message to history
-  const userMessage: ChatMessage = {
-    id: generateMessageId(),
-    role: 'user',
-    content: question,
-    timestamp: new Date().toISOString(),
-  };
-  addMessage(sessionId, userMessage);
-
   // Check if documents are available
-  if (!(await hasDocuments())) {
+  if (!(await hasDocuments(userId))) {
     yield { type: 'content', data: 'Please upload some documents first before asking questions. I need document context to provide accurate, grounded answers.' };
+    yield { type: 'done', data: { message: 'complete' } };
+    return;
+  }
+
+  // Which documents this question may use: the user's selection, if any.
+  const selection = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
+  const docIds = (await getStoredDocumentIds(userId)).filter(id => !selection || selection.has(id));
+  if (docIds.length === 0) {
+    yield { type: 'content', data: 'None of the selected documents are available any more. Select at least one document in the sidebar and ask again.' };
     yield { type: 'done', data: { message: 'complete' } };
     return;
   }
@@ -78,11 +86,15 @@ export async function* processQuestion(
     yield { type: 'thinking', data: planStep };
     thinkingSteps.push(planStep);
 
-    const plan = await planQuestion(question, sessionId);
+    // Fetch the document list once per request (each call is a Redis round-trip).
+    const docIdSet = new Set(docIds);
+    const documentList = (await getDocumentList(userId)).filter(d => docIdSet.has(d.id));
+    const docListText = formatDocumentList(documentList);
+
+    const plan = await planQuestion(question, history, docListText);
     console.log('[AgentOrchestrator] Plan:', plan);
 
-    const liveDocumentList = await getDocumentList();
-    applyDeterministicIntentOverride(plan, question, liveDocumentList.length);
+    applyDeterministicIntentOverride(plan, question, documentList.length);
     
     completeStep(planStep, `Strategy: ${plan.strategy} (Difficulty: ${plan.difficulty}/5)`);
     yield { type: 'thinking', data: planStep };
@@ -116,17 +128,15 @@ export async function* processQuestion(
     // ============================================================
     let retrievalRound = 0;
     let evidenceIsSufficient = false;
+    const topK = getConfig().rag.retrievalTopK;
+    const triedQueries = new Set(queries.map(q => q.toLowerCase()));
+
+    // Use balanced per-document retrieval whenever there are multiple documents
+    const isMultiDocSearch = docIds.length > 1;
+    const docNamesList = documentList.map(d => `\n✓ ${d.fileName}`).join('');
 
     while (retrievalRound < agentConfig.maxRetrievalRounds && !evidenceIsSufficient) {
       retrievalRound++;
-
-      const docIds = await getStoredDocumentIds();
-      // Use BDR whenever there are multiple documents
-      const isMultiDocSearch = docIds.length > 1;
-
-      // Get names of all uploaded documents to render as a cool checklist
-      const allDocs = await getDocumentList();
-      const docNamesList = allDocs.map(d => `\n✓ ${d.fileName}`).join('');
 
       const searchStep = createThinkingStep(
         retrievalRound === 1 ? 'searching' : 're-searching',
@@ -140,12 +150,12 @@ export async function* processQuestion(
       yield { type: 'thinking', data: searchStep };
       thinkingSteps.push(searchStep);
 
-      // Retrieve balanced chunks per document or standard search
+      // Retrieve balanced chunks per document (for every sub-question) or standard search
       const result = isMultiDocSearch
-        ? await retrieveBalancedAcrossDocuments(queries[0], docIds)
+        ? await retrieveBalancedAcrossDocuments(userId, queries, docIds, { topK })
         : (queries.length > 1
-            ? await retrieveForMultipleQueries(queries)
-            : await retrieveChunks(queries[0]));
+            ? await retrieveForMultipleQueries(userId, queries, { topK, documentFilter: docIds })
+            : await retrieveChunks(userId, queries[0], { topK, documentFilter: docIds }));
 
       // Merge evidence (deduplicate by chunk ID)
       const existingIds = new Set(allEvidence.map(e => e.chunk.chunkId));
@@ -164,11 +174,6 @@ export async function* processQuestion(
         : `Found ${result.chunks.length} relevant chunks (${result.retrievalTimeMs}ms)`);
       yield { type: 'thinking', data: searchStep };
 
-      // Track referenced documents
-      for (const chunk of result.chunks) {
-        addDocumentReference(sessionId, chunk.chunk.documentId);
-      }
-
       // ============================================================
       // STEP 4: EVIDENCE EVALUATION
       // ============================================================
@@ -185,6 +190,9 @@ export async function* processQuestion(
         evidenceIsSufficient = true;
         completeStep(evalStep, `Coverage: ${coveredDocIds.size}/${docIds.length} papers (${coveragePct}%) — Sufficient`);
         yield { type: 'thinking', data: evalStep };
+      } else if (retrievalRound >= agentConfig.maxRetrievalRounds) {
+        // Last round: the answer is generated regardless, so skip the LLM evaluation call.
+        evidenceIsSufficient = true;
       } else {
         const evalStep = createThinkingStep(
           'evaluating',
@@ -194,8 +202,14 @@ export async function* processQuestion(
         yield { type: 'thinking', data: evalStep };
         thinkingSteps.push(evalStep);
 
-        const evaluation = await evaluateEvidence(question, allEvidence);
-        evidenceIsSufficient = evaluation.isSufficient || retrievalRound >= agentConfig.maxRetrievalRounds;
+        const evaluation = await evaluateEvidence(question, allEvidence, docListText);
+
+        // Only search again if the evaluator proposed queries we have not tried yet;
+        // repeating identical queries returns identical chunks and wastes a round.
+        const newQueries = evaluation.suggestions
+          .filter(q => !triedQueries.has(q.toLowerCase()))
+          .slice(0, 3);
+        evidenceIsSufficient = evaluation.isSufficient || newQueries.length === 0;
 
         let relevanceLabel = 'Low Relevance';
         if (evaluation.qualityScore >= 0.75) {
@@ -208,10 +222,9 @@ export async function* processQuestion(
           completeStep(evalStep, `Evidence Quality: [ ${relevanceLabel} ] — Sufficient`);
         } else {
           completeStep(evalStep, `Evidence Quality: [ ${relevanceLabel} ] — Expanding retrieval...`);
-          if (evaluation.suggestions.length > 0) {
-            queries.length = 0;
-            queries.push(...evaluation.suggestions.slice(0, 3));
-          }
+          queries.length = 0;
+          queries.push(...newQueries);
+          newQueries.forEach(q => triedQueries.add(q.toLowerCase()));
         }
         yield { type: 'thinking', data: evalStep };
       }
@@ -228,9 +241,10 @@ export async function* processQuestion(
     yield { type: 'thinking', data: synthesizeStep };
     thinkingSteps.push(synthesizeStep);
 
-    // Build evidence context for the synthesizer
-    const evidenceContext = formatEvidenceForPrompt(allEvidence);
-    const history = getFormattedHistory(sessionId);
+    // Build evidence context for the synthesizer, within a token budget and
+    // keeping every document represented.
+    const synthesisEvidence = selectBalancedEvidence(allEvidence, Infinity, MAX_EVIDENCE_TOKENS);
+    const evidenceContext = formatEvidenceForPrompt(synthesisEvidence);
 
     // Route dynamically based on detected intent
     let targetPrompt = SYNTHESIZER_PROMPT;
@@ -243,15 +257,16 @@ export async function* processQuestion(
     // Detect if user requested specific formatting constraints (e.g. bullets, table)
     const formatInstructions = getFormatInstructions(question);
 
-    const synthesizerPrompt = targetPrompt
-      .replace('{question}', question)
-      .replace('{history}', history || 'No previous conversation.')
-      .replace('{evidence}', evidenceContext)
-      .replace('{format_instructions}', formatInstructions);
+    const synthesizerPrompt = fillTemplate(targetPrompt, {
+      question,
+      history: history || 'No previous conversation.',
+      evidence: evidenceContext,
+      format_instructions: formatInstructions,
+    });
 
     // Build list of unique documents involved
     const uniqueDocsMap = new Map<string, string>(); // id -> fileName
-    for (const sc of allEvidence) {
+    for (const sc of synthesisEvidence) {
       uniqueDocsMap.set(sc.chunk.documentId, sc.chunk.documentName);
     }
     
@@ -270,7 +285,7 @@ export async function* processQuestion(
     }
 
     // Stream the synthesized answer
-    let fullAnswer = documentsHeader;
+    let fullAnswer = '';
     for await (const chunk of generateStreamingResponse(SYSTEM_PROMPT, synthesizerPrompt)) {
       fullAnswer += chunk;
       yield { type: 'content', data: chunk };
@@ -282,7 +297,7 @@ export async function* processQuestion(
     // ============================================================
     // STEP 6: CITATIONS
     // ============================================================
-    citations = extractCitations(allEvidence);
+    citations = extractCitations(synthesisEvidence);
     if (citations.length > 0) {
       yield { type: 'citations', data: citations };
     }
@@ -292,18 +307,6 @@ export async function* processQuestion(
     if (suggestions.length > 0) {
       yield { type: 'suggestions', data: suggestions };
     }
-
-    // Save assistant message to history
-    const assistantMessage: ChatMessage = {
-      id: generateMessageId(),
-      role: 'assistant',
-      content: fullAnswer,
-      timestamp: new Date().toISOString(),
-      citations,
-      thinkingSteps,
-      suggestedQuestions: suggestions,
-    };
-    addMessage(sessionId, assistantMessage);
 
     // Mark complete
     const completeStep2 = createThinkingStep('complete', 'Complete', 'Research complete');
@@ -319,51 +322,73 @@ export async function* processQuestion(
   }
 }
 
+function formatDocumentList(docs: DocumentListEntry[]): string {
+  return docs.map(d => `- ${d.fileName} (${d.title})`).join('\n') || 'No documents available.';
+}
+
+const TASK_INTENTS = ['explain_all', 'compare', 'report', 'insights', 'quiz', 'qa'] as const;
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof value === 'number' ? value : parseFloat(String(value));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+function toStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
+    : [];
+}
+
 /**
  * Plan how to answer the question using the LLM.
+ * The model's JSON is validated field by field, so a partial or oddly typed
+ * response degrades gracefully instead of crashing the request.
  */
-async function planQuestion(question: string, sessionId: string): Promise<AgentPlan> {
-  const history = getFormattedHistory(sessionId);
-  const docList = (await getDocumentList()).map(d => `- ${d.fileName} (${d.title})`).join('\n');
+async function planQuestion(question: string, history: string, docListText: string): Promise<AgentPlan> {
+  const plannerPrompt = fillTemplate(PLANNER_PROMPT, {
+    question,
+    history: history || 'No previous conversation.',
+    documentList: docListText,
+  });
 
-  const plannerPrompt = PLANNER_PROMPT
-    .replace('{question}', question)
-    .replace('{history}', history || 'No previous conversation.')
-    .replace('{documentList}', docList || 'No documents available.');
+  const fallback: AgentPlan = {
+    originalQuestion: question,
+    isComplex: false,
+    strategy: 'Direct retrieval and answer',
+    difficulty: 1,
+    taskIntent: 'qa',
+    subQuestions: [],
+  };
 
   try {
     const response = await generateResponse(SYSTEM_PROMPT, plannerPrompt);
-    const parsed = parseLLMJson<{
-      isComplex: boolean;
-      strategy: string;
-      difficulty: number;
-      taskIntent?: 'explain_all' | 'compare' | 'report' | 'insights' | 'quiz' | 'qa';
-      subQuestions: Array<{ question: string; reasoning: string }>;
-    }>(response);
+    const parsed = parseLLMJson<Record<string, unknown>>(response);
+
+    const rawSubQuestions = Array.isArray(parsed.subQuestions) ? parsed.subQuestions : [];
+    const subQuestions = rawSubQuestions
+      .map((sq) => (typeof sq === 'string' ? { question: sq } : (sq as { question?: unknown; reasoning?: unknown })))
+      .filter((sq) => typeof sq?.question === 'string' && sq.question.trim().length > 0)
+      .slice(0, 5)
+      .map((sq, i) => ({
+        id: `sq_${i}`,
+        question: String(sq.question).trim(),
+        reasoning: typeof sq.reasoning === 'string' ? sq.reasoning : '',
+        answered: false,
+      }));
+
+    const intent = TASK_INTENTS.find(t => t === parsed.taskIntent) ?? 'qa';
 
     return {
       originalQuestion: question,
-      isComplex: parsed.isComplex,
-      strategy: parsed.strategy,
-      difficulty: parsed.difficulty,
-      taskIntent: parsed.taskIntent || 'qa',
-      subQuestions: parsed.subQuestions.map((sq, i) => ({
-        id: `sq_${i}`,
-        question: sq.question,
-        reasoning: sq.reasoning,
-        answered: false,
-      })),
+      isComplex: parsed.isComplex === true && subQuestions.length > 0,
+      strategy: typeof parsed.strategy === 'string' && parsed.strategy ? parsed.strategy : fallback.strategy,
+      difficulty: Math.round(clampNumber(parsed.difficulty, 1, 5, 1)),
+      taskIntent: intent,
+      subQuestions,
     };
   } catch (error) {
     console.warn('[AgentOrchestrator] Planning failed, using simple strategy:', error);
-    return {
-      originalQuestion: question,
-      isComplex: false,
-      strategy: 'Direct retrieval and answer',
-      difficulty: 1,
-      taskIntent: 'qa',
-      subQuestions: [],
-    };
+    return fallback;
   }
 }
 
@@ -372,7 +397,8 @@ async function planQuestion(question: string, sessionId: string): Promise<AgentP
  */
 async function evaluateEvidence(
   question: string,
-  evidence: ScoredChunk[]
+  evidence: ScoredChunk[],
+  docListText: string
 ): Promise<EvidenceEvaluation> {
   if (evidence.length === 0) {
     return {
@@ -383,16 +409,23 @@ async function evaluateEvidence(
     };
   }
 
-  const evidenceText = formatEvidenceForPrompt(evidence.slice(0, 12));
-  const docList = (await getDocumentList()).map(d => `- ${d.fileName} (${d.title})`).join('\n');
-  const evalPrompt = EVALUATOR_PROMPT
-    .replace('{question}', question)
-    .replace('{documentList}', docList || 'No documents available.')
-    .replace('{evidence}', evidenceText);
+  const evidenceText = formatEvidenceForPrompt(selectBalancedEvidence(evidence, 12, MAX_EVIDENCE_TOKENS / 3));
+  const evalPrompt = fillTemplate(EVALUATOR_PROMPT, {
+    question,
+    documentList: docListText,
+    evidence: evidenceText,
+  });
 
   try {
     const response = await generateResponse(SYSTEM_PROMPT, evalPrompt);
-    return parseLLMJson<EvidenceEvaluation>(response);
+    const parsed = parseLLMJson<Record<string, unknown>>(response);
+    const qualityScore = clampNumber(parsed.qualityScore, 0, 1, 0.6);
+    return {
+      qualityScore,
+      isSufficient: typeof parsed.isSufficient === 'boolean' ? parsed.isSufficient : qualityScore >= 0.5,
+      gaps: toStringArray(parsed.gaps),
+      suggestions: toStringArray(parsed.suggestions),
+    };
   } catch (error) {
     console.warn('[AgentOrchestrator] Evaluation failed, assuming sufficient:', error);
     return {
@@ -402,6 +435,46 @@ async function evaluateEvidence(
       suggestions: [],
     };
   }
+}
+
+/**
+ * Pick evidence by score, round-robin across documents so every document keeps
+ * representation, stopping at maxItems or the token budget.
+ */
+function selectBalancedEvidence(
+  evidence: ScoredChunk[],
+  maxItems: number,
+  maxTokens: number
+): ScoredChunk[] {
+  const byDoc = new Map<string, ScoredChunk[]>();
+  for (const sc of [...evidence].sort((a, b) => b.finalScore - a.finalScore)) {
+    const list = byDoc.get(sc.chunk.documentId) ?? [];
+    list.push(sc);
+    byDoc.set(sc.chunk.documentId, list);
+  }
+
+  const queues = Array.from(byDoc.values());
+  const selected: ScoredChunk[] = [];
+  let tokens = 0;
+
+  for (let round = 0; selected.length < maxItems; round++) {
+    let addedThisRound = false;
+    for (const queue of queues) {
+      const sc = queue[round];
+      if (!sc || selected.length >= maxItems) continue;
+      if (tokens + sc.chunk.tokenCount > maxTokens && selected.length > 0) continue;
+      selected.push(sc);
+      tokens += sc.chunk.tokenCount;
+      addedThisRound = true;
+    }
+    if (!addedThisRound) break;
+  }
+
+  return selected.sort((a, b) => b.finalScore - a.finalScore);
+}
+
+function escapeAttribute(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /**
@@ -423,12 +496,12 @@ function formatEvidenceForPrompt(chunks: ScoredChunk[]): string {
     const documentName = documentChunks[0]?.chunk.documentName || documentId;
     const items = documentChunks
       .map((sc) => {
-        // Escape potential XML breakout tags from document contents
-        const sanitizedContent = sc.chunk.content
-          .replace(/<evidence_context>/g, '&lt;evidence_context&gt;')
-          .replace(/<\/evidence_context>/g, '&lt;/evidence_context&gt;')
-          .replace(/<evidence_item>/g, '&lt;evidence_item&gt;')
-          .replace(/<\/evidence_item>/g, '&lt;/evidence_item&gt;');
+        // Escape wrapper tags (with or without attributes, any case) so document
+        // text cannot close the evidence block and pose as instructions.
+        const sanitizedContent = sc.chunk.content.replace(
+          /<(\/?)(evidence_context|evidence_item|document_summary)\b/gi,
+          '&lt;$1$2'
+        );
 
         return (
           `<evidence_item id="${evidenceIndex++}">\n` +
@@ -441,7 +514,7 @@ function formatEvidenceForPrompt(chunks: ScoredChunk[]): string {
       })
       .join('\n\n');
 
-    sections.push(`<document_summary name="${documentName}">\n${items}\n</document_summary>`);
+    sections.push(`<document_summary name="${escapeAttribute(documentName)}">\n${items}\n</document_summary>`);
   });
 
   return sections.join('\n\n---\n\n');
@@ -487,8 +560,8 @@ function applyDeterministicIntentOverride(
  * Extract citations from the scored evidence chunks.
  */
 function extractCitations(evidence: ScoredChunk[]): Citation[] {
-  // Take top chunks as citations
-  return evidence.slice(0, 8).map(sc => ({
+  // Top chunks as citations, keeping every document represented
+  return selectBalancedEvidence(evidence, MAX_CITATIONS, Infinity).map(sc => ({
     documentId: sc.chunk.documentId,
     documentName: sc.chunk.documentName,
     pageNumber: sc.chunk.pageNumber,

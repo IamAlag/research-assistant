@@ -1,86 +1,65 @@
 /**
- * Shared Document Store.
- * 
- * Persistent document metadata store shared across API routes and client requests.
- * Uses globalThis to survive Hot Module Replacement (HMR) in development mode.
+ * Document metadata store, one private workspace per user.
+ *
+ * Kept in memory (on globalThis so it survives hot reload) and mirrored to Redis
+ * when persistence is configured. Reads refresh from Redis (one HGETALL), so a
+ * document uploaded through another serverless instance shows up immediately.
  */
 
 import type { DocumentMetadata } from '@/types/document';
-import { loadDocumentRecords, saveDocumentRecords, isPersistentStorageConfigured } from './persistence-service';
+import { loadAllDocuments, saveDocument, removeDocument } from './persistence-service';
 
-// Ensure the map survives HMR reloads
 const globalForDocs = globalThis as unknown as {
-  documentStore: Map<string, DocumentMetadata>;
+  __raDocumentStores?: Map<string, Map<string, DocumentMetadata>>;
 };
 
-const documentStore = globalForDocs.documentStore ?? new Map<string, DocumentMetadata>();
+const stores = globalForDocs.__raDocumentStores ?? new Map<string, Map<string, DocumentMetadata>>();
+globalForDocs.__raDocumentStores = stores;
 
-globalForDocs.documentStore = documentStore;
-
-async function refreshDocumentStore(): Promise<void> {
-  if (!isPersistentStorageConfigured()) {
-    return;
+function storeFor(userId: string): Map<string, DocumentMetadata> {
+  let store = stores.get(userId);
+  if (!store) {
+    store = new Map();
+    stores.set(userId, store);
   }
+  return store;
+}
 
-  const persistedDocuments = await loadDocumentRecords<DocumentMetadata>();
-  documentStore.clear();
-
-  if (persistedDocuments && persistedDocuments.length > 0) {
-    for (const metadata of persistedDocuments) {
-      documentStore.set(metadata.id, metadata);
-    }
+async function refresh(userId: string): Promise<Map<string, DocumentMetadata>> {
+  const store = storeFor(userId);
+  const persisted = await loadAllDocuments<DocumentMetadata>(userId);
+  if (persisted !== null) {
+    store.clear();
+    for (const doc of persisted) store.set(doc.id, doc);
   }
+  return store;
 }
 
-async function persistDocumentStore(): Promise<void> {
-  if (!isPersistentStorageConfigured()) {
-    return;
-  }
-
-  await saveDocumentRecords(Array.from(documentStore.values()));
+export async function addDocument(userId: string, metadata: DocumentMetadata): Promise<void> {
+  await saveDocument(userId, metadata);
+  storeFor(userId).set(metadata.id, metadata);
 }
 
-export async function addDocument(metadata: DocumentMetadata): Promise<void> {
-  await refreshDocumentStore();
-  documentStore.set(metadata.id, metadata);
-  await persistDocumentStore();
+export async function getDocument(userId: string, id: string): Promise<DocumentMetadata | undefined> {
+  return (await refresh(userId)).get(id);
 }
 
-export async function getDocument(id: string): Promise<DocumentMetadata | undefined> {
-  await refreshDocumentStore();
-  return documentStore.get(id);
+/** All of the user's documents, newest first. */
+export async function getAllDocuments(userId: string): Promise<DocumentMetadata[]> {
+  const store = await refresh(userId);
+  return Array.from(store.values()).sort(
+    (a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime()
+  );
 }
 
-export async function getAllDocuments(): Promise<DocumentMetadata[]> {
-  await refreshDocumentStore();
-  return Array.from(documentStore.values())
-    .filter(d => !d.fileName.includes('persistence') && !d.fileName.includes('smoke') && !d.fileName.startsWith('test-') && d.fileName !== 'test.txt')
-    .sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+export async function deleteDocument(userId: string, id: string): Promise<boolean> {
+  await removeDocument(userId, id);
+  return storeFor(userId).delete(id);
 }
 
-export async function deleteDocument(id: string): Promise<boolean> {
-  await refreshDocumentStore();
-  const deleted = documentStore.delete(id);
-  if (deleted) {
-    await persistDocumentStore();
-  }
-  return deleted;
-}
-
-export async function getDocumentCount(): Promise<number> {
-  await refreshDocumentStore();
-  return Array.from(documentStore.values())
-    .filter(d => !d.fileName.includes('persistence') && !d.fileName.includes('smoke') && !d.fileName.startsWith('test-') && d.fileName !== 'test.txt')
-    .length;
-}
-
-export async function getDocumentList(): Promise<Array<{ id: string; fileName: string; title: string }>> {
-  await refreshDocumentStore();
-  return Array.from(documentStore.values())
-    .filter(d => !d.fileName.includes('persistence') && !d.fileName.includes('smoke') && !d.fileName.startsWith('test-') && d.fileName !== 'test.txt')
-    .map(d => ({
-      id: d.id,
-      fileName: d.fileName,
-      title: d.title,
-    }));
+export async function getDocumentList(
+  userId: string
+): Promise<Array<{ id: string; fileName: string; title: string }>> {
+  const docs = await getAllDocuments(userId);
+  return docs.map((d) => ({ id: d.id, fileName: d.fileName, title: d.title }));
 }

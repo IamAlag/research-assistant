@@ -33,7 +33,7 @@ function cleanEnvString(value: string | undefined, defaultValue: string = ''): s
   return lastLine.replace(/^['"]|['"]$/g, '').trim();
 }
 
-function safeParseInt(value: string | undefined, defaultValue: number): number {
+export function safeParseInt(value: string | undefined, defaultValue: number): number {
   const cleaned = cleanEnvString(value);
   if (!cleaned) return defaultValue;
   // Extract all digits (optionally signed) from the cleaned string
@@ -71,10 +71,10 @@ export function getConfig(): AppConfig {
       chatModel: chatModel,
     },
     rag: {
-      chunkSize: safeParseInt(process.env.CHUNK_SIZE, 600),
-      chunkOverlap: safeParseInt(process.env.CHUNK_OVERLAP, 120),
-      retrievalTopK: safeParseInt(process.env.RETRIEVAL_TOP_K, 4),
-      maxFileSizeMB: safeParseInt(process.env.MAX_FILE_SIZE_MB, 20),
+      chunkSize: Math.max(100, safeParseInt(process.env.CHUNK_SIZE, 600)),
+      chunkOverlap: Math.max(0, safeParseInt(process.env.CHUNK_OVERLAP, 120)),
+      retrievalTopK: Math.max(1, safeParseInt(process.env.RETRIEVAL_TOP_K, 8)),
+      maxFileSizeMB: Math.max(1, safeParseInt(process.env.MAX_FILE_SIZE_MB, 20)),
     },
     agent: {
       maxRetrievalRounds: 3,
@@ -89,5 +89,9 @@ export const SUPPORTED_EXTENSIONS = ['.pdf', '.txt', '.md'] as const;
 /** Max number of files per upload batch */
 export const MAX_BATCH_SIZE = 10;
 
-/** Maximum context window tokens to send to the LLM */
-export const MAX_CONTEXT_TOKENS = 120_000;
+/**
+ * Token budget for the evidence block sent to the synthesizer. Kept well below
+ * the model's context window so large multi-document requests stay inside
+ * Groq's per-minute token limits.
+ */
+export const MAX_EVIDENCE_TOKENS = 24_000;

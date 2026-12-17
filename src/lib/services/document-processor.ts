@@ -16,11 +16,11 @@
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { Document } from '@langchain/core/documents';
 import { getConfig } from '@/lib/config';
-import { cleanText, getSectionAtOffset, estimatePageNumber } from '@/lib/utils/text-cleaner';
+import { cleanText, buildSectionIndex, sectionAt, findPageBreaks, pageAt, PAGE_BREAK } from '@/lib/utils/text-cleaner';
 import { estimateTokenCount } from '@/lib/utils/token-counter';
 import { validateFile, validateExtractedText, getFileExtension } from '@/lib/utils/file-validator';
 import { generateDocumentId, generateChunkId } from '@/lib/utils/id-generator';
-import type { DocumentMetadata, DocumentChunk, UploadResult, SupportedFileType } from '@/types/document';
+import type { DocumentMetadata, DocumentChunk, SupportedFileType } from '@/types/document';
 
 /**
  * Some PDF.js bundles expect DOMMatrix-like globals that are not available in
@@ -112,7 +112,8 @@ export async function processDocument(
     fileName,
     pageCount,
     config.rag.chunkSize,
-    config.rag.chunkOverlap
+    // The splitter throws if overlap >= chunk size, so clamp a misconfigured env value.
+    Math.min(config.rag.chunkOverlap, Math.floor(config.rag.chunkSize / 2))
   );
 
   // Step 7: Build metadata
@@ -160,6 +161,28 @@ async function extractText(
 }
 
 /**
+ * Same as pdf-parse's built-in page renderer, but prefixes each page with a
+ * form feed so chunks can be mapped to their real page number later.
+ */
+async function renderPageWithMarker(pageData: {
+  getTextContent: (opts: object) => Promise<{ items: Array<{ str: string; transform: number[] }> }>;
+}): Promise<string> {
+  const textContent = await pageData.getTextContent({
+    normalizeWhitespace: false,
+    disableCombineTextItems: false,
+  });
+
+  let lastY: number | undefined;
+  let text = '';
+  for (const item of textContent.items) {
+    const y = item.transform[5];
+    text += lastY === undefined || lastY === y ? item.str : '\n' + item.str;
+    lastY = y;
+  }
+  return PAGE_BREAK + text;
+}
+
+/**
  * Extract text from a PDF buffer using pdf-parse.
  * Handles corrupted PDFs gracefully.
  */
@@ -169,7 +192,13 @@ async function extractPdfText(buffer: Buffer): Promise<{ text: string; pageCount
 
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const pdf = require('pdf-parse/lib/pdf-parse.js');
-    const data = await pdf(buffer, { version: 'v1.10.100' });
+    // Pass a plain Uint8Array copy, not a Node Buffer: pdf.js 1.10 (bundled by
+    // pdf-parse) misreads Buffer input, failing with random "bad XRef entry" /
+    // "Invalid number" errors on perfectly valid PDFs.
+    const data = await pdf(new Uint8Array(buffer), {
+      version: 'v1.10.100',
+      pagerender: renderPageWithMarker,
+    });
 
     return {
       text: data.text,
@@ -191,14 +220,15 @@ function extractTitle(text: string, fileName: string): string {
   if (h1Match) return h1Match[1].trim();
 
   // Try the first line if it looks like a title (< 100 chars, no period)
-  const firstLine = text.split('\n').find(l => l.trim().length > 0);
-  if (firstLine && firstLine.trim().length < 100 && !firstLine.includes('.')) {
-    return firstLine.trim();
+  const firstLine = text.split('\n').map(l => l.replace(/\f/g, '').trim()).find(l => l.length > 0);
+  if (firstLine && firstLine.length < 100 && !firstLine.includes('.')) {
+    return firstLine;
   }
 
-  // Fall back to filename without extension
+  // Fall back to filename without extension (extension match is case-insensitive)
   const ext = getFileExtension(fileName);
-  return fileName.replace(ext, '').replace(/[-_]/g, ' ').trim();
+  const baseName = ext ? fileName.slice(0, -ext.length) : fileName;
+  return baseName.replace(/[-_]/g, ' ').trim() || fileName;
 }
 
 /**
@@ -228,6 +258,7 @@ async function chunkDocument(
       '\n## ',     // H2 headings
       '\n### ',    // H3 headings
       '\n#### ',   // H4 headings
+      PAGE_BREAK,  // PDF page boundaries
       '\n\n',      // Paragraph breaks
       '\n',        // Line breaks
       '. ',        // Sentence boundaries
@@ -249,75 +280,42 @@ async function chunkDocument(
 
   const splitDocs = await splitter.splitDocuments([doc]);
 
-  // Enrich each chunk with metadata
-  const chunks: DocumentChunk[] = splitDocs.map((splitDoc, index) => {
-    const content = splitDoc.pageContent;
+  // Precompute heading and page positions once (previously every chunk rescanned
+  // the whole text from the start, which was O(n^2) for large documents).
+  const sectionIndex = buildSectionIndex(text);
+  const pageBreaks = findPageBreaks(text);
 
-    // Find the offset of this chunk in the original text
-    const startOffset = text.indexOf(content);
-    const endOffset = startOffset + content.length;
+  // Chunks come out in document order, so each search starts from the previous
+  // chunk's position. This is both faster and correct for repeated passages
+  // (indexOf from 0 always matched the first occurrence).
+  let searchFrom = 0;
 
-    return {
+  const chunks: DocumentChunk[] = [];
+  for (const splitDoc of splitDocs) {
+    const rawContent = splitDoc.pageContent;
+    let startOffset = text.indexOf(rawContent, searchFrom);
+    if (startOffset === -1) startOffset = text.indexOf(rawContent);
+    if (startOffset === -1) startOffset = searchFrom;
+    searchFrom = startOffset + 1;
+
+    // Page markers are only for bookkeeping; keep them out of stored text.
+    const content = rawContent.replace(/\f/g, '\n').trim();
+    if (content.length === 0) continue;
+
+    const index = chunks.length;
+    chunks.push({
       chunkId: generateChunkId(documentId, index),
       documentId,
       documentName,
       content,
-      pageNumber: estimatePageNumber(text, Math.max(0, startOffset), totalPages),
-      sectionHeading: getSectionAtOffset(text, Math.max(0, startOffset)),
+      pageNumber: pageAt(pageBreaks, startOffset, text.length, totalPages),
+      sectionHeading: sectionAt(sectionIndex, startOffset),
       chunkIndex: index,
       tokenCount: estimateTokenCount(content),
-      startOffset: Math.max(0, startOffset),
-      endOffset: Math.max(0, endOffset),
-    };
-  });
+      startOffset,
+      endOffset: startOffset + rawContent.length,
+    });
+  }
 
   return chunks;
-}
-
-/**
- * Process multiple files concurrently.
- * Returns results for all files, including failures.
- */
-export async function processMultipleDocuments(
-  files: Array<{ fileName: string; buffer: Buffer }>
-): Promise<UploadResult[]> {
-  const results = await Promise.allSettled(
-    files.map(async (file) => {
-      const startTime = Date.now();
-      try {
-        const { metadata, chunks } = await processDocument(file.fileName, file.buffer);
-        return {
-          success: true,
-          document: metadata,
-          processingTimeMs: Date.now() - startTime,
-          chunks,
-        };
-      } catch (error) {
-        return {
-          success: false,
-          document: null,
-          error: error instanceof Error ? error.message : 'Unknown error',
-          processingTimeMs: Date.now() - startTime,
-          chunks: [],
-        };
-      }
-    })
-  );
-
-  return results.map((result) => {
-    if (result.status === 'fulfilled') {
-      return {
-        success: result.value.success,
-        document: result.value.document,
-        error: result.value.error,
-        processingTimeMs: result.value.processingTimeMs,
-      };
-    }
-    return {
-      success: false,
-      document: null,
-      error: 'Unexpected processing error',
-      processingTimeMs: 0,
-    };
-  });
 }

@@ -21,12 +21,15 @@ This project explores document ingestion, chunking, retrieval, evidence evaluati
 
 ## Features
 
-- Ingestion for PDF, TXT, and Markdown files.
-- Text chunking with source metadata where available.
-- Retrieval workflow with similarity scoring and options intended to improve relevance and document coverage.
-- Iterative retrieval when the first evidence set appears weak.
-- Source-linked answers and a streaming chat interface with progress updates.
-- Optional persistent storage when the required Upstash configuration is supplied; otherwise, some state is kept in memory.
+- **GitHub sign-in with private workspaces.** Each user's documents and chats are stored under their own account; an optional allowlist limits who can sign in.
+- Ingestion for PDF, TXT, and Markdown files, with real page numbers for PDF citations.
+- **Semantic search** with a sentence-embedding model (all-MiniLM-L6-v2) that runs on the server, falling back to keyword-style hashing vectors if the model cannot load.
+- Balanced retrieval across documents, iterative retrieval when evidence is weak, and a choice of which documents a question may use.
+- Source-linked answers streamed with the agent's live reasoning steps.
+- **Saved chat history** you can reopen, continue and delete.
+- **Per-user rate limits** on questions and uploads to protect the LLM quota.
+- Optional Upstash Redis persistence, consistent across serverless instances; in-memory otherwise.
+- Unit and integration tests run in CI on every push.
 
 ## Architecture at a glance
 
@@ -53,10 +56,11 @@ flowchart TD
 | Styling and interaction | Tailwind CSS, Framer Motion, Lucide |
 | AI workflow | LangChain.js and custom orchestration |
 | Chat model provider | Groq-hosted Llama models |
-| Embedding representation | Local deterministic token-hashing vectors (a prototype approach, not a modern semantic embedding service) |
+| Authentication | Auth.js (NextAuth v5) with GitHub OAuth, JWT sessions |
+| Embeddings | all-MiniLM-L6-v2 via transformers.js (ONNX, on the server), hashing fallback |
 | Document processing | PDF parsing, text splitting, Markdown rendering |
-| Persistence | Optional Upstash Redis; in-memory paths are temporary |
-| CI | GitHub Actions: lint, TypeScript check, and production build |
+| Persistence and rate limiting | Optional Upstash Redis and @upstash/ratelimit; in-memory fallbacks |
+| Testing and CI | Vitest; GitHub Actions runs lint, type-check, tests and build |
 
 ## Run locally
 
@@ -65,6 +69,7 @@ flowchart TD
 - Node.js 22 (the version used by CI)
 - npm
 - A Groq API key
+- For sign-in: a GitHub OAuth app (optional locally)
 - Optional: Upstash Redis for persistence
 
 ### Setup
@@ -72,17 +77,27 @@ flowchart TD
 ```bash
 git clone https://github.com/IamAlag/research-assistant.git
 cd research-assistant
-npm ci --legacy-peer-deps
+npm ci
 ```
 
-Create a `.env.local` file in the project root:
+Copy `.env.example` to `.env.local` and fill in at least `GROQ_API_KEY`:
 
-```dotenv
-GROQ_API_KEY=replace-with-your-key
-GROQ_CHAT_MODEL=llama-3.3-70b-versatile
+```bash
+cp .env.example .env.local
 ```
 
-Never commit real API keys, tokens, or database credentials. If using Upstash Redis, configure the environment variables read by the storage implementation.
+Without the GitHub sign-in variables, `npm run dev` runs as a single local user, which is the quickest way to try the app. A production deployment refuses to run without sign-in configured.
+
+**Setting up GitHub sign-in**
+
+1. Create an OAuth app at GitHub → Settings → Developer settings → OAuth Apps.
+2. Homepage URL: your site (for example `http://localhost:3000`). Callback URL: `<your site>/api/auth/callback/github`.
+3. Put its client ID and secret in `AUTH_GITHUB_ID` and `AUTH_GITHUB_SECRET`, and generate `AUTH_SECRET` with `npx auth secret`.
+4. Optionally set `ALLOWED_GITHUB_USERS` to a comma-separated list of GitHub logins.
+
+**Embedding model.** The first upload or question downloads the model (about 23 MB) from Hugging Face and caches it. Set `EMBEDDING_PROVIDER=hash` to skip it.
+
+Never commit real API keys, tokens, or database credentials.
 
 Start the development server:
 
@@ -97,15 +112,19 @@ Useful checks:
 ```bash
 npm run lint
 npx tsc --noEmit
+npm test
 npm run build
 ```
 
 ## Repository map
 
 ```text
+src/auth.ts                  # GitHub sign-in (Auth.js) and current-user helper
 src/app/api/upload/          # Upload and ingest documents
 src/app/api/chat/            # Chat request and streamed response
 src/app/api/documents/       # Document catalogue operations
+src/app/api/conversations/   # Saved chat history
+src/lib/api-guard.ts         # Auth and rate-limit checks shared by API routes
 src/components/chat/         # Chat UI, messages, citations
 src/components/documents/    # Upload UI and document list
 src/lib/services/            # Orchestration, retrieval, model, storage, embeddings
@@ -115,23 +134,26 @@ src/lib/config.ts            # Environment variables and defaults
 docs/START_HERE.md           # Beginner-friendly learning guide
 docs/INTERVIEW_NOTES.md      # Interview preparation
 docs/architecture.md         # Architecture and trade-offs
+tests/                       # Vitest unit and integration tests
 ```
 
 ## Engineering trade-offs and limitations
 
-- **Vector quality is a known limitation.** The current embedding service hashes tokens into numeric vectors locally. This is deterministic and avoids another API dependency, but it is not equivalent to a modern semantic embedding model and may miss synonyms or related concepts.
+- **Embeddings run on the server.** The first request on a cold serverless instance loads the model (a few seconds). If it cannot load, search falls back to hashing vectors, which only match shared words.
 - **Retrieval is not proof of correctness.** Relevant passages can be missed, and a model can misinterpret retrieved evidence.
 - **Citations must be verified.** Source references improve inspectability but do not guarantee every claim is supported.
 - **In-memory mode is temporary.** Data may be lost between restarts or serverless instances.
-- **Uploaded files are untrusted input.** Do not upload confidential material to an unreviewed deployment. Before production use, validate upload limits and content types, add abuse controls and observability, and conduct a security review.
+- **Uploaded files are untrusted input.** Document text is escaped before it reaches the model, but prompt injection is not fully solved. Do not upload confidential material to an unreviewed deployment.
+- **Vercel limits request bodies to about 4.5 MB**, so larger files need a direct-to-storage upload (see next improvements).
 - **Evaluation is ongoing.** A useful benchmark should measure retrieval quality, citation support, answer correctness, latency, and provider cost on a documented question set.
 
 ## Next improvements
 
-- Compare local token-hashing vectors with a real semantic embedding model using a labelled question set.
-- Add tests for parsing, retrieval, citation support, and API error paths.
-- Measure latency and model cost rather than guessing.
-- Harden upload validation and add rate limiting before exposing the app to untrusted users.
+- Measure retrieval quality (hashing vs. MiniLM) on a labelled question set.
+- Direct-to-storage uploads for files over 4.5 MB, plus Word documents and OCR for scanned PDFs.
+- Clickable citations that open the PDF at the cited page.
+- Detect and flag prompt-injection attempts inside uploaded documents.
+- Track latency and model cost per request.
 
 ## About
 
