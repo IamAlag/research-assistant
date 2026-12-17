@@ -4,17 +4,20 @@
  * Header — App top bar with branding, controls, and status indicators.
  */
 
-import { Brain, Sparkles } from 'lucide-react';
+import { Brain, LogOut, Sparkles } from 'lucide-react';
 import { motion } from 'framer-motion';
 import ThemeToggle from './ThemeToggle';
+import { signOutAction } from '@/app/actions';
 
 interface HeaderProps {
   documentCount: number;
   onToggleSidebar: () => void;
   sidebarOpen: boolean;
+  user: { name: string; login: string; image?: string };
+  authEnabled: boolean;
 }
 
-export default function Header({ documentCount, onToggleSidebar, sidebarOpen }: HeaderProps) {
+export default function Header({ documentCount, onToggleSidebar, sidebarOpen, user, authEnabled }: HeaderProps) {
   return (
     <header className="h-14 flex items-center justify-between px-4 border-b border-[var(--border-color)]
                         bg-[var(--bg-secondary)] z-50 relative">
@@ -57,8 +60,33 @@ export default function Header({ documentCount, onToggleSidebar, sidebarOpen }: 
       </div>
 
       {/* Right — Controls */}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-3">
         <ThemeToggle />
+        <div className="flex items-center gap-2" title={`Signed in as ${user.login}`}>
+          {user.image ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={user.image} alt="" width={24} height={24} className="w-6 h-6 rounded-full" />
+          ) : (
+            <span className="w-6 h-6 rounded-full bg-[var(--color-primary-500)]/20 text-[var(--color-primary-300)]
+                             text-[11px] font-semibold flex items-center justify-center">
+              {user.name.slice(0, 1).toUpperCase()}
+            </span>
+          )}
+          <span className="hidden sm:inline text-xs text-[var(--text-secondary)]">{user.login}</span>
+        </div>
+        {authEnabled && (
+          <form action={signOutAction}>
+            <button
+              type="submit"
+              className="p-1.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)]
+                         hover:bg-[var(--color-glass-light)] transition-colors"
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut size={14} />
+            </button>
+          </form>
+        )}
       </div>
     </header>
   );

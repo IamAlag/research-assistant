@@ -9,7 +9,9 @@ import { FolderOpen } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import FileUploadZone from './FileUploadZone';
 import DocumentCard from './DocumentCard';
+import ConversationList from '@/components/chat/ConversationList';
 import type { DocumentMetadata } from '@/types/document';
+import type { ConversationSummary } from '@/types/chat';
 
 interface DocumentSidebarProps {
   documents: DocumentMetadata[];
@@ -18,6 +20,16 @@ interface DocumentSidebarProps {
   setIsUploading: (v: boolean) => void;
   onUploadComplete: () => void;
   onDeleteDocument: (id: string) => void;
+  /** Selected document ids; empty means "all documents". */
+  selectedIds: Set<string>;
+  onToggleSelected: (id: string) => void;
+  onClearSelection: () => void;
+  conversations: ConversationSummary[];
+  activeConversationId: string | null;
+  isBusy: boolean;
+  onSelectConversation: (id: string) => void;
+  onNewConversation: () => void;
+  onDeleteConversation: (id: string) => void;
 }
 
 export default function DocumentSidebar({
@@ -27,6 +39,15 @@ export default function DocumentSidebar({
   setIsUploading,
   onUploadComplete,
   onDeleteDocument,
+  selectedIds,
+  onToggleSelected,
+  onClearSelection,
+  conversations,
+  activeConversationId,
+  isBusy,
+  onSelectConversation,
+  onNewConversation,
+  onDeleteConversation,
 }: DocumentSidebarProps) {
   return (
     <AnimatePresence>
@@ -41,6 +62,15 @@ export default function DocumentSidebar({
           id="document-sidebar"
         >
           <div className="w-[300px] h-full flex flex-col">
+            <ConversationList
+              conversations={conversations}
+              activeId={activeConversationId}
+              disabled={isBusy}
+              onSelect={onSelectConversation}
+              onNew={onNewConversation}
+              onDelete={onDeleteConversation}
+            />
+
             {/* Sidebar header */}
             <div className="p-4 border-b border-[var(--border-color)]">
               <div className="flex items-center gap-2 mb-3">
@@ -59,6 +89,20 @@ export default function DocumentSidebar({
                 isUploading={isUploading}
                 setIsUploading={setIsUploading}
               />
+              {documents.length > 0 && (
+                <div className="flex items-center justify-between mt-3 text-[11px] text-[var(--text-tertiary)]">
+                  <span>
+                    {selectedIds.size === 0
+                      ? 'Questions use all documents'
+                      : `Questions use ${selectedIds.size} of ${documents.length} documents`}
+                  </span>
+                  {selectedIds.size > 0 && (
+                    <button onClick={onClearSelection} className="text-[var(--color-primary-300)] hover:underline">
+                      Use all
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Document list */}
@@ -86,6 +130,8 @@ export default function DocumentSidebar({
                     <DocumentCard
                       key={doc.id}
                       document={doc}
+                      selected={selectedIds.has(doc.id)}
+                      onToggleSelected={onToggleSelected}
                       onDelete={onDeleteDocument}
                     />
                   ))
@@ -101,30 +147,6 @@ export default function DocumentSidebar({
               const hours = Math.floor(totalMinutes / 60);
               const mins = totalMinutes % 60;
               const readingTime = hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-
-              const topics = new Set<string>();
-              documents.forEach(doc => {
-                const name = doc.fileName.toLowerCase();
-                const title = (doc.title || '').toLowerCase();
-                const text = `${name} ${title}`;
-                
-                if (text.includes('agent') || text.includes('tool') || text.includes('energy') || text.includes('2606')) {
-                  topics.add('AI Agents');
-                }
-                if (text.includes('security') || text.includes('inject') || text.includes('iject') || text.includes('attack') || text.includes('vulner')) {
-                  topics.add('AI Security');
-                }
-                if (text.includes('adversar') || text.includes('evolut') || text.includes('nlp') || text.includes('classif') || text.includes('natural language')) {
-                  topics.add('Adversarial NLP');
-                }
-                if (text.includes('eval') || text.includes('bench') || text.includes('task') || text.includes('hiring') || text.includes('resume') || text.includes('screening')) {
-                  topics.add('Benchmarks');
-                }
-              });
-              if (topics.size === 0) {
-                topics.add('Document Synthesis');
-                topics.add('Semantic Q&A');
-              }
 
               return (
                 <div className="p-4 border-t border-[var(--border-color)] bg-[var(--bg-primary)]/40 space-y-3.5">
@@ -155,22 +177,6 @@ export default function DocumentSidebar({
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <p className="text-[9px] font-semibold text-[var(--text-tertiary)] uppercase tracking-wider">
-                      Research Domains
-                    </p>
-                    <div className="flex flex-wrap gap-1">
-                      {Array.from(topics).map((topic, i) => (
-                        <span 
-                          key={i} 
-                          className="text-[9px] px-2 py-0.5 rounded-full bg-[var(--color-primary-500)]/10 
-                                     border border-[var(--color-primary-500)]/20 text-[var(--color-primary-300)]"
-                        >
-                          • {topic}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
                 </div>
               );
             })()}

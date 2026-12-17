@@ -17,7 +17,6 @@
 
 import { generateResponse, generateStreamingResponse, parseLLMJson, fillTemplate } from './llm-service';
 import { retrieveChunks, retrieveForMultipleQueries, retrieveBalancedAcrossDocuments } from './retrieval-service';
-import { addMessage, getFormattedHistory, addDocumentReference } from './memory-service';
 import { hasDocuments, getStoredDocumentIds } from './vector-store-provider';
 import { getDocumentList } from './document-store';
 import { getConfig, MAX_EVIDENCE_TOKENS } from '@/lib/config';
@@ -25,8 +24,8 @@ import { SYSTEM_PROMPT } from '@/lib/prompts/system-prompt';
 import { PLANNER_PROMPT } from '@/lib/prompts/planner-prompt';
 import { EVALUATOR_PROMPT } from '@/lib/prompts/evaluator-prompt';
 import { SYNTHESIZER_PROMPT, REPORT_PROMPT, COMPARE_PROMPT } from '@/lib/prompts/synthesizer-prompt';
-import { generateMessageId, generateStepId } from '@/lib/utils/id-generator';
-import type { ChatMessage, Citation, ThinkingStep, StreamEvent } from '@/types/chat';
+import { generateStepId } from '@/lib/utils/id-generator';
+import type { Citation, ThinkingStep, StreamEvent } from '@/types/chat';
 import type { AgentPlan, EvidenceEvaluation, AgentConfig } from '@/types/agent';
 import type { ScoredChunk } from '@/types/retrieval';
 import { DEFAULT_AGENT_CONFIG } from '@/types/agent';
@@ -40,32 +39,41 @@ const MAX_CITATIONS = 8;
  * Run the agentic reasoning pipeline for a user question.
  * Yields StreamEvent objects that the API route serializes as SSE.
  */
-export async function* processQuestion(
-  question: string,
-  sessionId: string,
-  config: Partial<AgentConfig> = {}
-): AsyncGenerator<StreamEvent> {
+export interface QuestionInput {
+  /** Owner of the workspace to search */
+  userId: string;
+  question: string;
+  /** Earlier turns of this conversation, formatted for prompts (excluding this question) */
+  history: string;
+  /** Restrict the search to these documents; empty or missing = all of the user's documents */
+  documentIds?: string[];
+  config?: Partial<AgentConfig>;
+}
+
+export async function* processQuestion({
+  userId,
+  question,
+  history,
+  documentIds,
+  config = {},
+}: QuestionInput): AsyncGenerator<StreamEvent> {
   const agentConfig = { ...DEFAULT_AGENT_CONFIG, ...config };
   const thinkingSteps: ThinkingStep[] = [];
   const allEvidence: ScoredChunk[] = [];
   let citations: Citation[] = [];
 
-  // Read history BEFORE saving the new question, otherwise the question
-  // appears twice in every prompt (once as history, once as the question).
-  const history = getFormattedHistory(sessionId);
-
-  // Save user message to history
-  const userMessage: ChatMessage = {
-    id: generateMessageId(),
-    role: 'user',
-    content: question,
-    timestamp: new Date().toISOString(),
-  };
-  addMessage(sessionId, userMessage);
-
   // Check if documents are available
-  if (!(await hasDocuments())) {
+  if (!(await hasDocuments(userId))) {
     yield { type: 'content', data: 'Please upload some documents first before asking questions. I need document context to provide accurate, grounded answers.' };
+    yield { type: 'done', data: { message: 'complete' } };
+    return;
+  }
+
+  // Which documents this question may use: the user's selection, if any.
+  const selection = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
+  const docIds = (await getStoredDocumentIds(userId)).filter(id => !selection || selection.has(id));
+  if (docIds.length === 0) {
+    yield { type: 'content', data: 'None of the selected documents are available any more. Select at least one document in the sidebar and ask again.' };
     yield { type: 'done', data: { message: 'complete' } };
     return;
   }
@@ -79,7 +87,8 @@ export async function* processQuestion(
     thinkingSteps.push(planStep);
 
     // Fetch the document list once per request (each call is a Redis round-trip).
-    const documentList = await getDocumentList();
+    const docIdSet = new Set(docIds);
+    const documentList = (await getDocumentList(userId)).filter(d => docIdSet.has(d.id));
     const docListText = formatDocumentList(documentList);
 
     const plan = await planQuestion(question, history, docListText);
@@ -122,7 +131,6 @@ export async function* processQuestion(
     const topK = getConfig().rag.retrievalTopK;
     const triedQueries = new Set(queries.map(q => q.toLowerCase()));
 
-    const docIds = await getStoredDocumentIds();
     // Use balanced per-document retrieval whenever there are multiple documents
     const isMultiDocSearch = docIds.length > 1;
     const docNamesList = documentList.map(d => `\n✓ ${d.fileName}`).join('');
@@ -144,10 +152,10 @@ export async function* processQuestion(
 
       // Retrieve balanced chunks per document (for every sub-question) or standard search
       const result = isMultiDocSearch
-        ? await retrieveBalancedAcrossDocuments(queries, docIds, { topK })
+        ? await retrieveBalancedAcrossDocuments(userId, queries, docIds, { topK })
         : (queries.length > 1
-            ? await retrieveForMultipleQueries(queries, { topK })
-            : await retrieveChunks(queries[0], { topK }));
+            ? await retrieveForMultipleQueries(userId, queries, { topK, documentFilter: docIds })
+            : await retrieveChunks(userId, queries[0], { topK, documentFilter: docIds }));
 
       // Merge evidence (deduplicate by chunk ID)
       const existingIds = new Set(allEvidence.map(e => e.chunk.chunkId));
@@ -165,11 +173,6 @@ export async function* processQuestion(
         ? `Retrieved ${result.chunks.length} chunks covering ${coveredDocIds.size}/${docIds.length} papers`
         : `Found ${result.chunks.length} relevant chunks (${result.retrievalTimeMs}ms)`);
       yield { type: 'thinking', data: searchStep };
-
-      // Track referenced documents
-      for (const docId of new Set(result.chunks.map(c => c.chunk.documentId))) {
-        addDocumentReference(sessionId, docId);
-      }
 
       // ============================================================
       // STEP 4: EVIDENCE EVALUATION
@@ -304,19 +307,6 @@ export async function* processQuestion(
     if (suggestions.length > 0) {
       yield { type: 'suggestions', data: suggestions };
     }
-
-    // Save assistant message to history (without the documents header, which
-    // would only waste tokens when replayed as history)
-    const assistantMessage: ChatMessage = {
-      id: generateMessageId(),
-      role: 'assistant',
-      content: fullAnswer,
-      timestamp: new Date().toISOString(),
-      citations,
-      thinkingSteps,
-      suggestedQuestions: suggestions,
-    };
-    addMessage(sessionId, assistantMessage);
 
     // Mark complete
     const completeStep2 = createThinkingStep('complete', 'Complete', 'Research complete');

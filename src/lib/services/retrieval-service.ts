@@ -32,6 +32,7 @@ function queryTerms(query: string): string[] {
  * Retrieve relevant chunks for a query using the configured strategy.
  */
 export async function retrieveChunks(
+  userId: string,
   query: string,
   config: Partial<RetrievalConfig> = {}
 ): Promise<RetrievalResult> {
@@ -43,8 +44,8 @@ export async function retrieveChunks(
   const fetchK = mergedConfig.useReranking ? mergedConfig.topK * 2 : mergedConfig.topK;
 
   const searchResults = mergedConfig.useMMR
-    ? await mmrSearch(query, fetchK, mergedConfig.mmrLambda, mergedConfig.documentFilter)
-    : await similaritySearch(query, fetchK, mergedConfig.documentFilter);
+    ? await mmrSearch(userId, query, fetchK, mergedConfig.mmrLambda, mergedConfig.documentFilter)
+    : await similaritySearch(userId, query, fetchK, mergedConfig.documentFilter);
 
   let passing = searchResults.filter((result) => result.score >= mergedConfig.similarityThreshold);
   if (passing.length === 0) {
@@ -126,11 +127,12 @@ function mergeByChunk(groups: ScoredChunk[][]): ScoredChunk[] {
  * Deduplicates results across queries.
  */
 export async function retrieveForMultipleQueries(
+  userId: string,
   queries: string[],
   config: Partial<RetrievalConfig> = {}
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
-  const results = await Promise.all(queries.map((q) => retrieveChunks(q, config)));
+  const results = await Promise.all(queries.map((q) => retrieveChunks(userId, q, config)));
   const mergedChunks = mergeByChunk(results.map((r) => r.chunks));
 
   return {
@@ -147,6 +149,7 @@ export async function retrieveForMultipleQueries(
  * every query. This prevents a single document from dominating the context.
  */
 export async function retrieveBalancedAcrossDocuments(
+  userId: string,
   queries: string[],
   documentIds: string[],
   config: Partial<RetrievalConfig> = {}
@@ -165,7 +168,7 @@ export async function retrieveBalancedAcrossDocuments(
   for (const docId of documentIds) {
     const perQuery = await Promise.all(
       queries.map((query) =>
-        retrieveChunks(query, {
+        retrieveChunks(userId, query, {
           ...mergedConfig,
           topK: chunksPerDoc,
           // Very low threshold so local embeddings don't drop an entire paper on broad queries
@@ -184,7 +187,7 @@ export async function retrieveBalancedAcrossDocuments(
     } else {
       // Fallback: the opening chunks of the document
       perDocument.push(
-        getIntroductoryChunks(docId, chunksPerDoc).map((chunk) => ({
+        getIntroductoryChunks(userId, docId, chunksPerDoc).map((chunk) => ({
           chunk,
           similarityScore: 0.15,
           finalScore: 0.15,

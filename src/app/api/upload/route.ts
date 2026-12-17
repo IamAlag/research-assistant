@@ -14,11 +14,19 @@ import { addChunksToStore, deleteDocumentChunks } from '@/lib/services/vector-st
 import { addDocument } from '@/lib/services/document-store';
 import { getConfig, MAX_BATCH_SIZE } from '@/lib/config';
 import type { UploadResult } from '@/types/document';
+import { enforceRateLimit, requireUser } from '@/lib/api-guard';
 
 /** Maximum request duration for large files */
 export const maxDuration = 120;
 
 export async function POST(request: NextRequest) {
+  const guard = await requireUser();
+  if (guard.response) return guard.response;
+  const userId = guard.user.id;
+
+  const limited = await enforceRateLimit(guard.user, 'upload');
+  if (limited) return limited;
+
   let formData: FormData;
   try {
     formData = await request.formData();
@@ -65,16 +73,16 @@ export async function POST(request: NextRequest) {
       const buffer = Buffer.from(await file.arrayBuffer());
       const { metadata, chunks } = await processDocument(file.name, buffer);
 
-      await addChunksToStore(chunks);
+      await addChunksToStore(userId, chunks);
       storedDocumentId = metadata.id;
-      await addDocument(metadata);
+      await addDocument(userId, metadata);
 
       results.push({ success: true, document: metadata, processingTimeMs: Date.now() - startTime });
     } catch (error) {
       console.error(`[Upload API] Failed to process "${file.name}":`, error);
       // Roll back chunks so a failed upload never leaves searchable orphans.
       if (storedDocumentId) {
-        await deleteDocumentChunks(storedDocumentId).catch(() => undefined);
+        await deleteDocumentChunks(userId, storedDocumentId).catch(() => undefined);
       }
       results.push({
         success: false,

@@ -1,71 +1,55 @@
 /**
  * Persistence Service (optional Upstash Redis).
  *
- * Storage layout (v2):
- * - research-assistant:documents:v2        HASH   docId -> DocumentMetadata
- * - research-assistant:chunk-index:v2      SET    docIds that have stored chunks
- * - research-assistant:chunks:v2:<docId>   STRING DocumentChunk[] for one document
+ * Every key is scoped to one user, so workspaces are private by construction:
+ * there is no query that can return another user's data.
  *
- * Why per-document keys instead of one big JSON blob:
- * - Writes are atomic per document (HSET / SADD), so two serverless instances
- *   uploading at the same time no longer overwrite each other's data.
- * - Each upload only sends that document's chunks, instead of re-sending every
- *   chunk (and every embedding) in the whole workspace.
- * - Embeddings are NOT stored: they are deterministic and cheap to recompute
- *   locally, and storing 768 floats per chunk quickly exceeded Redis request limits.
+ *   ra:u:<uid>:documents              HASH    docId -> DocumentMetadata
+ *   ra:u:<uid>:chunk-index            SET     docIds with stored chunks
+ *   ra:u:<uid>:chunks:<docId>         STRING  { embedderId, chunks, vectors }
+ *   ra:u:<uid>:conversations          HASH    conversationId -> ConversationSummary
+ *   ra:u:<uid>:messages:<convId>      LIST    ChatMessage (oldest first, capped)
  *
- * Data written by the old v1 layout (two big JSON arrays) is migrated on first read.
+ * Writes are per document / per message (HSET, SADD, RPUSH), so concurrent requests
+ * on different serverless instances never overwrite each other.
+ *
+ * Read functions return null when Redis is not configured or unreachable, so
+ * callers can fall back to in-memory state. Write functions throw, so failures
+ * are reported to the user instead of silently losing data.
  */
 
 import { Redis } from '@upstash/redis';
 
-const PREFIX = 'research-assistant';
-const DOCUMENTS_KEY = `${PREFIX}:documents:v2`;
-const CHUNK_INDEX_KEY = `${PREFIX}:chunk-index:v2`;
-const chunkKey = (documentId: string) => `${PREFIX}:chunks:v2:${documentId}`;
+const PREFIX = 'ra:u';
+const userKey = (userId: string, suffix: string) => `${PREFIX}:${userId}:${suffix}`;
 
-const LEGACY_DOCUMENTS_KEY = `${PREFIX}:documents:v1`;
-const LEGACY_VECTORS_KEY = `${PREFIX}:vectors:v1`;
+/** Messages kept per conversation */
+export const MAX_STORED_MESSAGES = 200;
 
 const globalForRedis = globalThis as unknown as {
   __raRedisClient?: Redis | null;
   __raRedisConfigLogged?: boolean;
-  __raLegacyDocsChecked?: boolean;
-  __raLegacyChunksChecked?: boolean;
 };
 
-function getRedisConfig(): { url: string; token: string } | null {
+export function getRedisClient(): Redis | null {
+  if (globalForRedis.__raRedisClient !== undefined) {
+    return globalForRedis.__raRedisClient;
+  }
+
   const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
   if (!url || !token) {
     if (!globalForRedis.__raRedisConfigLogged) {
       globalForRedis.__raRedisConfigLogged = true;
-      console.warn(
-        '[Persistence] Upstash Redis REST URL/token not set - using in-memory storage. ' +
-        'Data will be lost on restart.'
-      );
+      console.warn('[Persistence] Upstash Redis not configured - using in-memory storage (lost on restart).');
     }
-    return null;
-  }
-
-  return { url, token };
-}
-
-function getRedisClient(): Redis | null {
-  if (globalForRedis.__raRedisClient !== undefined) {
-    return globalForRedis.__raRedisClient;
-  }
-
-  const config = getRedisConfig();
-  if (!config) {
     globalForRedis.__raRedisClient = null;
     return null;
   }
 
   try {
-    globalForRedis.__raRedisClient = new Redis({ url: config.url, token: config.token });
-    console.log('[Persistence] Redis client initialised for', new URL(config.url).host);
+    globalForRedis.__raRedisClient = new Redis({ url, token });
   } catch (error) {
     console.error('[Persistence] Failed to initialise Redis client:', error);
     globalForRedis.__raRedisClient = null;
@@ -89,111 +73,68 @@ function parseMaybeJson<T>(value: unknown): T | null {
   return value as T;
 }
 
-// ---------------------------------------------------------------------------
-// Documents
-// ---------------------------------------------------------------------------
-
-async function migrateLegacyDocuments<T extends { id: string }>(client: Redis): Promise<T[]> {
-  if (globalForRedis.__raLegacyDocsChecked) return [];
-  globalForRedis.__raLegacyDocsChecked = true;
-
-  const legacy = parseMaybeJson<T[]>(await client.get(LEGACY_DOCUMENTS_KEY));
-  if (!Array.isArray(legacy) || legacy.length === 0) return [];
-
-  const entries: Record<string, T> = {};
-  for (const doc of legacy) entries[doc.id] = doc;
-  await client.hset(DOCUMENTS_KEY, entries);
-  console.log(`[Persistence] Migrated ${legacy.length} documents from v1 layout`);
-  return legacy;
-}
-
-/**
- * Load all document metadata. Returns null when Redis is not configured or unreachable,
- * so callers can fall back to their in-memory copy.
- */
-export async function loadAllDocuments<T extends { id: string }>(): Promise<T[] | null> {
+async function readHashValues<T>(key: string): Promise<T[] | null> {
   const client = getRedisClient();
   if (!client) return null;
-
   try {
-    const hash = await client.hgetall<Record<string, unknown>>(DOCUMENTS_KEY);
-    const docs = hash
-      ? Object.values(hash).map((v) => parseMaybeJson<T>(v)).filter((d): d is T => d !== null)
-      : [];
-    if (docs.length > 0) return docs;
-    return await migrateLegacyDocuments<T>(client);
+    const hash = await client.hgetall<Record<string, unknown>>(key);
+    return hash ? Object.values(hash).map((v) => parseMaybeJson<T>(v)).filter((v): v is T => v !== null) : [];
   } catch (error) {
-    console.warn('[Persistence] Failed to load documents:', error);
+    console.warn(`[Persistence] Failed to read ${key}:`, error);
     return null;
   }
 }
 
-export async function saveDocument<T extends { id: string }>(doc: T): Promise<void> {
-  const client = getRedisClient();
-  if (!client) return;
-  await client.hset(DOCUMENTS_KEY, { [doc.id]: doc });
+// ---------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------
+
+export function loadAllDocuments<T>(userId: string): Promise<T[] | null> {
+  return readHashValues<T>(userKey(userId, 'documents'));
 }
 
-export async function removeDocument(documentId: string): Promise<void> {
-  const client = getRedisClient();
-  if (!client) return;
-  await client.hdel(DOCUMENTS_KEY, documentId);
+export async function saveDocument<T extends { id: string }>(userId: string, doc: T): Promise<void> {
+  await getRedisClient()?.hset(userKey(userId, 'documents'), { [doc.id]: doc });
+}
+
+export async function removeDocument(userId: string, documentId: string): Promise<void> {
+  await getRedisClient()?.hdel(userKey(userId, 'documents'), documentId);
 }
 
 // ---------------------------------------------------------------------------
-// Chunks
+// Chunks (+ their embedding vectors)
 // ---------------------------------------------------------------------------
 
-async function migrateLegacyChunks(client: Redis): Promise<string[]> {
-  if (globalForRedis.__raLegacyChunksChecked) return [];
-  globalForRedis.__raLegacyChunksChecked = true;
-
-  const legacy = parseMaybeJson<Array<{ chunk: { documentId: string } }>>(
-    await client.get(LEGACY_VECTORS_KEY)
-  );
-  if (!Array.isArray(legacy) || legacy.length === 0) return [];
-
-  const byDoc = new Map<string, unknown[]>();
-  for (const entry of legacy) {
-    if (!entry?.chunk?.documentId) continue;
-    const list = byDoc.get(entry.chunk.documentId) ?? [];
-    list.push(entry.chunk);
-    byDoc.set(entry.chunk.documentId, list);
-  }
-
-  for (const [docId, chunks] of byDoc) {
-    await saveChunks(docId, chunks);
-  }
-  console.log(`[Persistence] Migrated chunks for ${byDoc.size} documents from v1 layout`);
-  return Array.from(byDoc.keys());
+export interface StoredChunks<T> {
+  /** Which embedding model produced `vectors`; vectors from another model are recomputed. */
+  embedderId: string;
+  chunks: T[];
+  /** Base64 of the concatenated Float32 vectors, one per chunk. */
+  vectors?: string;
 }
 
-/** IDs of documents with stored chunks, or null if Redis is unavailable. */
-export async function listChunkDocumentIds(): Promise<string[] | null> {
+/** IDs of the user's documents with stored chunks, or null if Redis is unavailable. */
+export async function listChunkDocumentIds(userId: string): Promise<string[] | null> {
   const client = getRedisClient();
   if (!client) return null;
-
   try {
-    const ids = await client.smembers(CHUNK_INDEX_KEY);
-    if (ids.length > 0) return ids.map(String);
-    return await migrateLegacyChunks(client);
+    return (await client.smembers(userKey(userId, 'chunk-index'))).map(String);
   } catch (error) {
     console.warn('[Persistence] Failed to list chunk index:', error);
     return null;
   }
 }
 
-/** Load chunks for the given documents. Missing documents are omitted. */
-export async function loadChunks<T>(documentIds: string[]): Promise<Map<string, T[]>> {
-  const result = new Map<string, T[]>();
+export async function loadChunks<T>(userId: string, documentIds: string[]): Promise<Map<string, StoredChunks<T>>> {
+  const result = new Map<string, StoredChunks<T>>();
   const client = getRedisClient();
   if (!client || documentIds.length === 0) return result;
 
   try {
-    const values = await client.mget<unknown[]>(...documentIds.map(chunkKey));
+    const values = await client.mget<unknown[]>(...documentIds.map((id) => userKey(userId, `chunks:${id}`)));
     values.forEach((value, i) => {
-      const chunks = parseMaybeJson<T[]>(value);
-      if (Array.isArray(chunks)) result.set(documentIds[i], chunks);
+      const stored = parseMaybeJson<StoredChunks<T>>(value);
+      if (stored && Array.isArray(stored.chunks)) result.set(documentIds[i], stored);
     });
   } catch (error) {
     console.warn('[Persistence] Failed to load chunks:', error);
@@ -201,21 +142,65 @@ export async function loadChunks<T>(documentIds: string[]): Promise<Map<string, 
   return result;
 }
 
-export async function saveChunks<T>(documentId: string, chunks: T[]): Promise<void> {
+export async function saveChunks<T>(userId: string, documentId: string, stored: StoredChunks<T>): Promise<void> {
   const client = getRedisClient();
   if (!client) return;
   const pipeline = client.pipeline();
-  pipeline.set(chunkKey(documentId), chunks);
-  pipeline.sadd(CHUNK_INDEX_KEY, documentId);
+  pipeline.set(userKey(userId, `chunks:${documentId}`), stored);
+  pipeline.sadd(userKey(userId, 'chunk-index'), documentId);
   await pipeline.exec();
 }
 
-export async function removeChunks(documentId: string): Promise<void> {
+export async function removeChunks(userId: string, documentId: string): Promise<void> {
   const client = getRedisClient();
   if (!client) return;
   const pipeline = client.pipeline();
-  pipeline.srem(CHUNK_INDEX_KEY, documentId);
-  pipeline.del(chunkKey(documentId));
+  pipeline.srem(userKey(userId, 'chunk-index'), documentId);
+  pipeline.del(userKey(userId, `chunks:${documentId}`));
+  await pipeline.exec();
+}
+
+// ---------------------------------------------------------------------------
+// Conversations
+// ---------------------------------------------------------------------------
+
+export function loadConversationSummaries<T>(userId: string): Promise<T[] | null> {
+  return readHashValues<T>(userKey(userId, 'conversations'));
+}
+
+export async function saveConversationSummary<T extends { id: string }>(userId: string, summary: T): Promise<void> {
+  await getRedisClient()?.hset(userKey(userId, 'conversations'), { [summary.id]: summary });
+}
+
+export async function appendMessages<T>(userId: string, conversationId: string, messages: T[]): Promise<void> {
+  const client = getRedisClient();
+  if (!client || messages.length === 0) return;
+  const key = userKey(userId, `messages:${conversationId}`);
+  const pipeline = client.pipeline();
+  pipeline.rpush(key, ...messages.map((m) => JSON.stringify(m)));
+  pipeline.ltrim(key, -MAX_STORED_MESSAGES, -1);
+  await pipeline.exec();
+}
+
+export async function loadMessages<T>(userId: string, conversationId: string, last?: number): Promise<T[] | null> {
+  const client = getRedisClient();
+  if (!client) return null;
+  try {
+    const start = last ? -last : 0;
+    const values = await client.lrange(userKey(userId, `messages:${conversationId}`), start, -1);
+    return values.map((v) => parseMaybeJson<T>(v)).filter((v): v is T => v !== null);
+  } catch (error) {
+    console.warn('[Persistence] Failed to load messages:', error);
+    return null;
+  }
+}
+
+export async function removeConversation(userId: string, conversationId: string): Promise<void> {
+  const client = getRedisClient();
+  if (!client) return;
+  const pipeline = client.pipeline();
+  pipeline.hdel(userKey(userId, 'conversations'), conversationId);
+  pipeline.del(userKey(userId, `messages:${conversationId}`));
   await pipeline.exec();
 }
 
@@ -228,7 +213,7 @@ export async function pingPersistence(): Promise<{ ok: boolean; error?: string }
   const client = getRedisClient();
   if (!client) return { ok: false, error: 'Redis is not configured' };
 
-  const key = `${PREFIX}:debug:${Date.now()}`;
+  const key = `ra:debug:${Date.now()}`;
   try {
     await client.set(key, { ok: true }, { ex: 60 });
     const roundTrip = await client.get<{ ok: boolean }>(key);

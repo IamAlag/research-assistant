@@ -33,7 +33,7 @@ function cleanEnvString(value: string | undefined, defaultValue: string = ''): s
   return lastLine.replace(/^['"]|['"]$/g, '').trim();
 }
 
-function safeParseInt(value: string | undefined, defaultValue: number): number {
+export function safeParseInt(value: string | undefined, defaultValue: number): number {
   const cleaned = cleanEnvString(value);
   if (!cleaned) return defaultValue;
   // Extract all digits (optionally signed) from the cleaned string

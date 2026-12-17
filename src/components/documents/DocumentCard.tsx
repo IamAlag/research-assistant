@@ -11,6 +11,8 @@ import type { DocumentMetadata } from '@/types/document';
 
 interface DocumentCardProps {
   document: DocumentMetadata;
+  selected: boolean;
+  onToggleSelected: (id: string) => void;
   onDelete: (id: string) => void;
 }
 
@@ -20,7 +22,7 @@ const fileIcons: Record<string, React.ReactNode> = {
   md: <FileCode size={16} className="text-green-400" />,
 };
 
-export default function DocumentCard({ document: doc, onDelete }: DocumentCardProps) {
+export default function DocumentCard({ document: doc, selected, onToggleSelected, onDelete }: DocumentCardProps) {
   const sizeKB = (doc.fileSize / 1024).toFixed(0);
   const sizeDisplay = doc.fileSize > 1024 * 1024
     ? `${(doc.fileSize / 1024 / 1024).toFixed(1)} MB`
@@ -38,6 +40,13 @@ export default function DocumentCard({ document: doc, onDelete }: DocumentCardPr
       id={`doc-card-${doc.id}`}
     >
       <div className="flex items-start gap-2.5">
+        <input
+          type="checkbox"
+          checked={selected}
+          onChange={() => onToggleSelected(doc.id)}
+          className="mt-1 shrink-0 accent-[var(--color-primary-500)] cursor-pointer"
+          aria-label={`Include ${doc.fileName} in questions`}
+        />
         <div className="mt-0.5 shrink-0">
           {fileIcons[doc.fileType] || <FileText size={16} />}
         </div>

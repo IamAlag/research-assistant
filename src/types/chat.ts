@@ -76,6 +76,21 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
+/** Identifies the conversation a streamed answer belongs to */
+export interface ConversationRef {
+  id: string;
+  title: string;
+}
+
+/** A saved conversation as listed in the sidebar */
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
 /** A chat session containing a conversation thread */
 export interface ChatSession {
   /** Unique session ID */
@@ -95,7 +110,7 @@ export interface ChatSession {
 /** Shape of the streamed response from the chat API */
 export interface StreamEvent {
   /** Event type */
-  type: 'thinking' | 'content' | 'citations' | 'suggestions' | 'token_usage' | 'error' | 'done';
+  type: 'conversation' | 'thinking' | 'content' | 'citations' | 'suggestions' | 'token_usage' | 'error' | 'done';
   /** Event payload */
-  data: ThinkingStep | string | Citation[] | string[] | TokenUsage | { message: string };
+  data: ThinkingStep | string | Citation[] | string[] | TokenUsage | { message: string } | ConversationRef;
 }
