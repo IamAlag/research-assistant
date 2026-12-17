@@ -9,12 +9,14 @@ const nextConfig: NextConfig = {
   // transformers.js loads the ONNX runtime in a way the file tracer cannot see,
   // so include it explicitly for the API routes that embed text.
   outputFileTracingIncludes: {
-    "/api/**": [
+    "/api/{chat,upload,documents}": [
       "node_modules/onnxruntime-node/package.json",
       "node_modules/onnxruntime-node/dist/**",
       "node_modules/onnxruntime-node/lib/**",
-      // Vercel runs linux/x64; binaries for other platforms would push the function past 250 MB.
-      "node_modules/onnxruntime-node/bin/napi-v*/linux/x64/**",
+      // Only the two CPU runtime files for linux/x64 (what Vercel runs). Not the whole
+      // folder: it can also hold optional CUDA libraries far bigger than the 250 MB limit.
+      "node_modules/onnxruntime-node/bin/napi-v*/linux/x64/libonnxruntime.so.1",
+      "node_modules/onnxruntime-node/bin/napi-v*/linux/x64/onnxruntime_binding.node",
       "node_modules/onnxruntime-common/**",
     ],
   },
